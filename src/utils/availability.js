@@ -457,9 +457,129 @@ export function findAvailableUnits({
 }
 
 /**
+ * Normalize Vietnamese text for accent-insensitive matching and common sheet typos.
+ */
+export function normalizeViText(str) {
+  return String(str ?? '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/\bdoulbe\b/g, 'double')
+    .replace(/\s+/g, ' ');
+}
+
+const DOUBLE_CATEGORY_QUERIES = new Set([
+  'phong doi',
+  'doi',
+  'double',
+  'hang phong doi',
+  'phong double',
+]);
+
+const SINGLE_CATEGORY_QUERIES = new Set([
+  'phong don',
+  'don',
+  'single',
+  'hang phong don',
+]);
+
+/**
+ * Match a room_id / room_name / category query against the ROOMS list.
+ * Handles Vietnamese accents, "Phòng đôi" <-> "double", and common typos ("Doulbe").
+ */
+export function matchTargetRooms(rooms = [], roomQuery = '') {
+  const list = Array.isArray(rooms) ? rooms : [];
+  if (!roomQuery || !String(roomQuery).trim()) {
+    return {
+      matchedRooms: list,
+      isSpecificSingleRoom: false,
+      isCategoryQuery: false,
+      requestedRoomFallback: false,
+    };
+  }
+
+  const q = normalizeViText(roomQuery);
+
+  // Step A: exact room_id match
+  const exactIdMatches = list.filter((r) => normalizeViText(r?.room_id) === q);
+  if (exactIdMatches.length > 0) {
+    return {
+      matchedRooms: exactIdMatches,
+      isSpecificSingleRoom: exactIdMatches.length === 1,
+      isCategoryQuery: false,
+      requestedRoomFallback: false,
+    };
+  }
+
+  // Step B: category match (phòng đôi / phòng đơn)
+  if (DOUBLE_CATEGORY_QUERIES.has(q)) {
+    const matched = list.filter((r) => {
+      const idUpper = String(r?.room_id || '').trim().toUpperCase();
+      const nameNorm = normalizeViText(r?.room_name);
+      return (
+        idUpper.startsWith('DOI-') ||
+        nameNorm.includes('double') ||
+        nameNorm.includes('phong doi')
+      );
+    });
+    return {
+      matchedRooms: matched.length > 0 ? matched : list,
+      isSpecificSingleRoom: false,
+      isCategoryQuery: matched.length > 0,
+      requestedRoomFallback: matched.length === 0,
+    };
+  }
+
+  if (SINGLE_CATEGORY_QUERIES.has(q)) {
+    const matched = list.filter((r) => {
+      const idUpper = String(r?.room_id || '').trim().toUpperCase();
+      return (
+        idUpper.startsWith('DON-') ||
+        idUpper === 'DL-THONG' ||
+        idUpper === 'DL-MAY'
+      );
+    });
+    return {
+      matchedRooms: matched.length > 0 ? matched : list,
+      isSpecificSingleRoom: false,
+      isCategoryQuery: matched.length > 0,
+      requestedRoomFallback: matched.length === 0,
+    };
+  }
+
+  // Step C: flexible room_name match ("phòng đôi lớn" <-> "Phòng Doulbe Lớn")
+  const qAlias = q.replace(/\bphong doi\b/g, 'phong double').replace(/\bdoi\b/g, 'double');
+  const nameMatches = list.filter((r) => {
+    const nameNorm = normalizeViText(r?.room_name);
+    if (!nameNorm) return false;
+    return nameNorm.includes(q) || nameNorm.includes(qAlias);
+  });
+  if (nameMatches.length > 0) {
+    return {
+      matchedRooms: nameMatches,
+      isSpecificSingleRoom: nameMatches.length === 1,
+      isCategoryQuery: false,
+      requestedRoomFallback: false,
+    };
+  }
+
+  // Step D: fallback to all rooms
+  return {
+    matchedRooms: list,
+    isSpecificSingleRoom: false,
+    isCategoryQuery: false,
+    requestedRoomFallback: true,
+  };
+}
+
+/**
  * Evaluate full-stay availability night by night AND continuously across [checkIn, checkOut].
+ * Uses standard room capacity (max_guests) by default so extra floor mattresses are NOT
+ * silently inflated into homestay capacity unless allowExtraMattress is explicitly true.
  * If even ONE single night has 0 free units, fewer than roomsNeeded free units,
- * or total max capacity < guests, that date is recorded in insufficientDates and
+ * or effective capacity < guests, that date is recorded in insufficientDates and
  * isSufficientForFullStay is false.
  */
 export function evaluateStayAvailability({
@@ -469,6 +589,7 @@ export function evaluateStayAvailability({
   checkOut,
   guests = 1,
   roomsNeeded = 1,
+  allowExtraMattress = false,
   now = nowMs(),
 }) {
   const reqInMs = parseVnDateTime(checkIn);
@@ -479,6 +600,7 @@ export function evaluateStayAvailability({
 
   const guestCount = Number(guests) > 0 ? Number(guests) : 1;
   const neededRooms = Number(roomsNeeded) > 0 ? Math.floor(Number(roomsNeeded)) : 1;
+  const useExtraMattress = Boolean(allowExtraMattress);
 
   const activeRooms = (rooms || []).filter((room) => {
     if (!room?.room_id) return false;
@@ -524,8 +646,9 @@ export function evaluateStayAvailability({
       maxCapacity += freeCount * maxAllowedGuests;
     }
 
+    const effectiveCapacity = useExtraMattress ? maxCapacity : standardCapacity;
     const insufficient =
-      totalFreeUnits === 0 || totalFreeUnits < neededRooms || guestCount > maxCapacity;
+      totalFreeUnits === 0 || totalFreeUnits < neededRooms || guestCount > effectiveCapacity;
     if (insufficient) {
       insufficientDates.push(dateStr);
     }
@@ -568,17 +691,27 @@ export function evaluateStayAvailability({
     });
   }
 
+  const effectiveContinuousCapacity = useExtraMattress
+    ? continuousMaxCapacity
+    : continuousStandardCapacity;
+  const hasSplitStayConflict =
+    insufficientDates.length === 0 &&
+    (continuousTotalUnits < neededRooms || guestCount > effectiveContinuousCapacity);
+
   const isSufficientForFullStay =
     insufficientDates.length === 0 &&
     continuousTotalUnits > 0 &&
     continuousTotalUnits >= neededRooms &&
-    continuousMaxCapacity >= guestCount;
+    effectiveContinuousCapacity >= guestCount;
 
   return {
     nights,
     perNightSummary,
     insufficientDates,
     isSufficientForFullStay,
+    allowExtraMattress: useExtraMattress,
+    hasSplitStayConflict,
+    effectiveContinuousCapacity,
     continuousTotalUnits,
     continuousStandardCapacity,
     continuousMaxCapacity,

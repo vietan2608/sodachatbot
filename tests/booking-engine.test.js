@@ -10,6 +10,7 @@ import {
   parseVnDateTime,
   findAvailableUnits,
   evaluateStayAvailability,
+  matchTargetRooms,
   calculateStayPrice,
 } from '../src/utils/availability.js';
 import {
@@ -1117,5 +1118,174 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       pricingRules: liveRules,
     });
     assert.equal(at0200.earlyCheckInSurcharge, 500000);
+  });
+
+  it('TC33: live sheet data uses standard max_guests (rejects 9 & 10 guests on 01/01-03/01 and 20 guests on 24/12-28/12, allows single DON-LUX for 4)', async () => {
+    const liveRooms = [
+      {
+        room_id: 'DON-TC',
+        room_name: 'Phòng Tiêu Chuẩn',
+        max_guests: '2',
+        total_units: '3',
+        price_weekday: '450.000 ₫',
+        price_weekend: '450.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DON-VD',
+        room_name: 'Phòng View Đồi',
+        max_guests: '2',
+        total_units: '3',
+        price_weekday: '600.000 ₫',
+        price_weekend: '600.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DON-LUX',
+        room_name: 'Phòng Luxury',
+        max_guests: '2',
+        total_units: '1',
+        price_weekday: '750.000 ₫',
+        price_weekend: '750.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DOI-3NG',
+        room_name: 'Phòng Double Nhỏ',
+        max_guests: '4',
+        total_units: '1',
+        price_weekday: '700.000 ₫',
+        price_weekend: '700.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DOI-4NG',
+        room_name: 'Phòng Doulbe Lớn',
+        max_guests: '5',
+        total_units: '1',
+        price_weekday: '800.000 ₫',
+        price_weekend: '800.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+    ];
+    const liveBookings = [
+      { booking_id: 'DL261224-01', room_id: 'DOI-4NG', unit_no: '1', check_in: '2026-12-25 14:00', check_out: '2026-12-27 12:00', guests: '4', status: 'CONFIRMED' },
+      { booking_id: 'DL261230-01', room_id: 'DON-TC', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '2', status: 'CONFIRMED' },
+      { booking_id: 'DL261230-02', room_id: 'DON-VD', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '2', status: 'CONFIRMED' },
+      { booking_id: 'DL261230-03', room_id: 'DOI-3NG', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '3', status: 'CONFIRMED' },
+      { booking_id: 'DL261230-04', room_id: 'DOI-4NG', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '4', status: 'CONFIRMED' },
+      { booking_id: 'DL261231-01', room_id: 'DON-VD', unit_no: '2', check_in: '2026-12-31 14:00:00', check_out: '2027-01-03 12:00:00', guests: '4', status: 'CONFIRMED' },
+      { booking_id: 'DL270107-01', room_id: 'DON-TC', unit_no: '1', check_in: '2027-01-07 14:00:00', check_out: '2027-01-10 12:00:00', guests: '2', status: 'CONFIRMED' },
+      { booking_id: 'DL270107-02', room_id: 'DON-VD', unit_no: '2', check_in: '2027-01-07 14:00:00', check_out: '2027-01-10 12:00:00', guests: '4', status: 'CONFIRMED' },
+    ];
+    useSandbox({ rooms: liveRooms, bookings: liveBookings });
+
+    const for8 = await toolCheckAvailability({
+      check_in: '2027-01-01 14:00',
+      check_out: '2027-01-03 12:00',
+      guests: 8,
+    });
+    assert.equal(for8.insufficient_for_full_stay, false);
+    assert.equal(for8.total_available_capacity, 8);
+    assert.equal(for8.available_count, 3);
+
+    const for9 = await toolCheckAvailability({
+      check_in: '2027-01-01 14:00',
+      check_out: '2027-01-03 12:00',
+      guests: 9,
+    });
+    assert.equal(for9.available_count, 0);
+    assert.equal(for9.insufficient_for_full_stay, true);
+    assert.deepEqual(for9.insufficient_dates, ['2027-01-01']);
+    assert.deepEqual(for9.available_rooms, []);
+
+    const for10 = await toolCheckAvailability({
+      check_in: '2027-01-01 14:00',
+      check_out: '2027-01-03 12:00',
+      guests: 10,
+    });
+    assert.equal(for10.available_count, 0);
+    assert.equal(for10.insufficient_for_full_stay, true);
+    assert.deepEqual(for10.insufficient_dates, ['2027-01-01']);
+    assert.deepEqual(for10.available_rooms, []);
+
+    const for20 = await toolCheckAvailability({
+      check_in: '2026-12-24 14:00',
+      check_out: '2026-12-28 12:00',
+      guests: 20,
+    });
+    assert.equal(for20.available_count, 0);
+    assert.equal(for20.insufficient_for_full_stay, true);
+    assert.deepEqual(for20.insufficient_dates, ['2026-12-25', '2026-12-26']);
+    assert.deepEqual(for20.available_rooms, []);
+
+    const luxSingle = await toolCheckAvailability({
+      check_in: '2027-01-01 14:00',
+      check_out: '2027-01-03 12:00',
+      guests: 4,
+      room_id: 'DON-LUX',
+    });
+    assert.equal(luxSingle.available_count, 1);
+    assert.equal(luxSingle.insufficient_for_full_stay, false);
+  });
+
+  it('TC34: matches typo "Phòng Doulbe Lớn" & category queries, and flags split-stay capacity conflicts', async () => {
+    const liveRooms = [
+      { room_id: 'DON-TC', room_name: 'Phòng Tiêu Chuẩn', max_guests: '2', total_units: '1', price_weekday: '450000', price_weekend: '450000', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DON-VD', room_name: 'Phòng View Đồi', max_guests: '2', total_units: '1', price_weekday: '600000', price_weekend: '600000', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DON-LUX', room_name: 'Phòng Luxury', max_guests: '2', total_units: '1', price_weekday: '750000', price_weekend: '750000', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DOI-3NG', room_name: 'Phòng Double Nhỏ', max_guests: '4', total_units: '1', price_weekday: '700000', price_weekend: '700000', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DOI-4NG', room_name: 'Phòng Doulbe Lớn', max_guests: '5', total_units: '1', price_weekday: '800000', price_weekend: '800000', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+    ];
+
+    const m1 = matchTargetRooms(liveRooms, 'Phòng Double Lớn');
+    assert.equal(m1.requestedRoomFallback, false);
+    assert.equal(m1.matchedRooms.length, 1);
+    assert.equal(m1.matchedRooms[0].room_id, 'DOI-4NG');
+
+    const m2 = matchTargetRooms(liveRooms, 'phòng đôi lớn');
+    assert.equal(m2.requestedRoomFallback, false);
+    assert.equal(m2.matchedRooms[0].room_id, 'DOI-4NG');
+
+    useSandbox({
+      rooms: liveRooms,
+      bookings: [
+        { booking_id: 'BK-D4', room_id: 'DOI-4NG', unit_no: '1', check_in: '2026-12-25 14:00', check_out: '2026-12-27 12:00', guests: '4', status: 'CONFIRMED' },
+      ],
+    });
+
+    const doubleRes = await toolCheckAvailability({
+      check_in: '2026-12-24 14:00',
+      check_out: '2026-12-28 12:00',
+      guests: 4,
+      room_id: 'Phòng Double Lớn',
+    });
+    assert.equal(doubleRes.requested_room_unavailable, true);
+    assert.deepEqual(doubleRes.requested_room_insufficient_dates, ['2026-12-25', '2026-12-26']);
+
+    // Split-stay conflict: Night 1 free {DON-VD, DON-LUX} (stdCap=4), Night 2 free {DON-TC, DON-LUX} (stdCap=4)
+    // Only DON-LUX is continuously free (continuousStandardCapacity = 2 < 4)
+    useSandbox({
+      rooms: liveRooms.slice(0, 3),
+      bookings: [
+        { booking_id: 'BK-S1', room_id: 'DON-TC', unit_no: '1', check_in: '2026-12-25 14:00', check_out: '2026-12-26 12:00', guests: '2', status: 'CONFIRMED' },
+        { booking_id: 'BK-S2', room_id: 'DON-VD', unit_no: '1', check_in: '2026-12-26 14:00', check_out: '2026-12-27 12:00', guests: '2', status: 'CONFIRMED' },
+      ],
+    });
+
+    const splitRes = await toolCheckAvailability({
+      check_in: '2026-12-25 14:00',
+      check_out: '2026-12-27 12:00',
+      guests: 4,
+    });
+    assert.equal(splitRes.available_count, 0);
+    assert.equal(splitRes.insufficient_for_full_stay, true);
+    assert.equal(splitRes.has_split_stay_conflict, true);
+    assert.deepEqual(splitRes.available_rooms, []);
   });
 });

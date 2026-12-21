@@ -561,6 +561,80 @@ const SCENARIOS = [
       }
     },
   },
+  {
+    id: 'S15_LIVE_SHEET_8_TO_10_GUESTS_SINGLE_DAY_SHORTAGE',
+    title: 'Dữ liệu thật: Lượt 1 hỏi 8 người 01/01-03/01 (đủ 4 phòng đơn), Lượt 2 đổi lên 10 người lớn -> phải gọi lại tool & báo không đủ phòng đêm 01/01',
+    async run() {
+      const liveRooms = [
+        { room_id: 'DON-TC', room_name: 'Phòng Tiêu Chuẩn', max_guests: '2', total_units: '3', price_weekday: '450.000 ₫', price_weekend: '450.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', description: 'Nệm 1m6' },
+        { room_id: 'DON-VD', room_name: 'Phòng View Đồi', max_guests: '2', total_units: '3', price_weekday: '600.000 ₫', price_weekend: '600.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', description: 'Nệm 1m6' },
+        { room_id: 'DON-LUX', room_name: 'Phòng Luxury', max_guests: '2', total_units: '1', price_weekday: '750.000 ₫', price_weekend: '750.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', description: 'Nệm 1m6, có thể lót thêm nệm 1m2' },
+        { room_id: 'DOI-3NG', room_name: 'Phòng Double Nhỏ', max_guests: '4', total_units: '1', price_weekday: '700.000 ₫', price_weekend: '700.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', description: '2 nệm 1m2 ghép 2m4' },
+        { room_id: 'DOI-4NG', room_name: 'Phòng Doulbe Lớn', max_guests: '5', total_units: '1', price_weekday: '800.000 ₫', price_weekend: '800.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', description: '2 nệm 1m8 ghép 3m6' },
+      ];
+      const liveBookings = [
+        { booking_id: 'DL261224-01', room_id: 'DOI-4NG', unit_no: '1', check_in: '2026-12-25 14:00', check_out: '2026-12-27 12:00', guests: '4', status: 'CONFIRMED' },
+        { booking_id: 'DL261230-01', room_id: 'DON-TC', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '2', status: 'CONFIRMED' },
+        { booking_id: 'DL261230-02', room_id: 'DON-VD', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '2', status: 'CONFIRMED' },
+        { booking_id: 'DL261230-03', room_id: 'DOI-3NG', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '3', status: 'CONFIRMED' },
+        { booking_id: 'DL261230-04', room_id: 'DOI-4NG', unit_no: '1', check_in: '2026-12-30 14:00:00', check_out: '2027-01-02 12:00:00', guests: '4', status: 'CONFIRMED' },
+        { booking_id: 'DL261231-01', room_id: 'DON-VD', unit_no: '2', check_in: '2026-12-31 14:00:00', check_out: '2027-01-03 12:00:00', guests: '4', status: 'CONFIRMED' },
+      ];
+      const livePricingRules = [
+        { rule_type: 'HOLIDAY', start_date: '2027-01-01', end_date: '2027-01-02', room_id: 'ALL', surcharge_type: 'PERCENT', value: '50', note: 'Phụ thu lễ cuối năm/Tết Dương lịch' },
+        { rule_type: 'EXTRA_GUEST', start_date: '', end_date: '', room_id: 'ALL', surcharge_type: 'FIXED', value: '150000', note: 'Phụ thu khách phát sinh mỗi người/đêm' },
+      ];
+
+      const sb = createHomestaySandbox({
+        now: '2026-12-22 09:00:00',
+        rooms: liveRooms,
+        bookings: liveBookings,
+        pricingRules: livePricingRules,
+      });
+      setMessageDebounceMs(0);
+      const psid = 'sim_s15';
+      try {
+        await handleIncomingCustomerMessage({
+          psid,
+          text: 'Mình hỏi phòng cho 8 người ngày 1/1. Trả phòng ngày 3/1',
+        });
+        const turn1Texts = sb.getMessengerTexts(psid);
+        const turn1Reply = turn1Texts.join('\n');
+        assert(
+          /(hết phòng đôi|phòng đôi.*hết)/i.test(turn1Reply),
+          `Turn 1 should inform double rooms are sold out, got: ${turn1Reply}`
+        );
+
+        const prevCount = turn1Texts.length;
+        await handleIncomingCustomerMessage({
+          psid,
+          text: 'Mình đổi ý 10 người lớn thì còn phòng ko',
+        });
+        const turn2Texts = sb.getMessengerTexts(psid).slice(prevCount);
+        const turn2Reply = turn2Texts.join('\n');
+        const lower2 = turn2Reply.toLowerCase();
+
+        assert(
+          lower2.includes('không đủ') ||
+            lower2.includes('không có đủ') ||
+            lower2.includes('hết phòng') ||
+            lower2.includes('không còn đủ'),
+          `Turn 2 MUST clearly report insufficient/no rooms for 10 guests on 01/01-03/01, got: ${turn2Reply}`
+        );
+        assert(
+          !/(6\.750\.000|5\.400\.000|giữ chỗ|xin họ tên|số điện thoại để em lên đơn)/i.test(turn2Reply),
+          `Turn 2 MUST NOT pitch/book 4 single rooms for 10 guests, got: ${turn2Reply}`
+        );
+        assert(
+          !/(DON-TC|DON-VD|DON-LUX|DOI-3NG|DOI-4NG)/.test(turn2Reply),
+          `Turn 2 MUST NOT expose internal room_id, got: ${turn2Reply}`
+        );
+        return { turn1: turn1Texts, turn2: turn2Texts };
+      } finally {
+        sb.teardown();
+      }
+    },
+  },
 ];
 
 async function main() {
