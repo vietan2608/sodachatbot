@@ -3,9 +3,9 @@
 - **Dự án**: Soda House — Chatbot Facebook Messenger Homestay Đà Lạt
 - **Mốc thời gian giả lập (Mock Clock)**: `2026-12-22 09:00:00` (`Asia/Ho_Chi_Minh`, UTC+7)
 - **Kết quả xác nhận cuối cùng**:
-  - **Tầng 1 (`npm run test:engine`)**: **29 / 29 PASS** (5 nhóm)
+  - **Tầng 1 (`npm run test:engine`)**: **32 / 32 PASS** (5 nhóm)
   - **Unit test cũ (`npm run test:logic`)**: **9 / 9 PASS** (3 nhóm)
-  - **Tầng 2 AI Simulator (`npm run test:sim`)**: **13 / 13 PASS** (Gemini API thật trên Sandbox hoàn toàn cô lập)
+  - **Tầng 2 AI Simulator (`npm run test:sim`)**: **14 / 14 PASS** (Gemini API thật trên Sandbox hoàn toàn cô lập)
 
 ---
 
@@ -26,7 +26,7 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 ## 2. Kết quả Kiểm thử Tầng 1 (`tests/booking-engine.test.js`)
 
 - **Lần chạy 1 (trước khi tự sửa lỗi)**: `11 PASS / 17 FAIL`
-- **Lần chạy sau Self-Healing & sweep cuối**: **`29 PASS / 0 FAIL`**
+- **Lần chạy sau Self-Healing & sweep cuối**: **`32 PASS / 0 FAIL`**
 
 | Mã | Nhóm | Kịch bản | Trạng thái |
 |---|---|---|---|
@@ -59,6 +59,9 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 | TC27 | Thanh toán & Webhook | Chuyển tiền trễ khi `HOLD` đã `CANCELLED` và căn đã bị khách mới đặt -> không ghi đè, ghi `LATE_CONFLICT`, báo khẩn Telegram | PASS |
 | TC28 | Thanh toán & Webhook | Callback Telegram `confirm:` / `cancel:` idempotent; lệnh `/pause`, `/resume`, `/today` hoạt động đúng | PASS |
 | TC29 | Giá & Phụ thu `%` | Parse đúng `EARLY_CHECKIN` / `LATE_CHECKOUT` dạng `'50%'` và khung giờ viết trong cột `note` | PASS |
+| TC30 | Kiểm tra full-stay | Thiếu phòng 1 đêm (`2026-12-31`) trong kỳ `29/12 → 02/01` (cả theo `guests` lẫn `rooms_needed`) -> `available_count: 0`, `insufficient_for_full_stay: true`, `available_rooms: []`; hỗ trợ parse `DD/MM/YYYY` | PASS |
+| TC31 | `unit_no` thủ công & split-night | 2 đơn ghi tay trùng `unit_no = 1` hoặc để trống `unit_no` trên `DL-MAY` (2 căn) khóa đủ cả 2 căn; kẹt chéo đêm giữa 2 căn (`split-night`) -> báo không đủ cho full-stay | PASS |
+| TC32 | `suggestedCheckIn` & regex phụ thu | Ẩn `suggestedCheckIn` khi xung đột giữa kỳ nhiều ngày; parse chuẩn rule `"sau 05:00 sáng (đến trước 14:00): phụ thu 30%"` (`08:00` → `30%`, `05:00` → `50%`, `02:00` → `100%`) | PASS |
 
 ---
 
@@ -66,7 +69,7 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 
 - **Vòng 1**: `11 PASS / 1 FAIL` (`S09` không gọi `request_human_support`; phát hiện thêm lỗi tiềm ẩn AI cộng lặp phụ thu nhận sớm ở `S08`)
 - **Vòng 2 (vá `ai.js` và chạy `--only=S08,S09`)**: `2 PASS / 0 FAIL`
-- **Sweep cuối cùng (toàn bộ 13 kịch bản sau khi chốt chính sách mới)**: **`13 PASS / 0 FAIL`** (S08 cũng đã được siết prompt để gọi tool `check_availability` ngay trong lượt đầu thay vì hứa kiểm tra miệng)
+- **Sweep cuối cùng (toàn bộ 14 kịch bản sau khi siết kiểm tra phòng theo từng đêm)**: **`14 PASS / 0 FAIL`** (S08 đã gọi tool `check_availability` ngay trong lượt đầu thay vì hứa kiểm tra miệng; S14 xác nhận báo ngay không đủ phòng khi chỉ kẹt 1 đêm giữa kỳ)
 
 | Mã | Kịch bản | Trạng thái |
 |---|---|---|
@@ -83,6 +86,7 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 | S13_CHILD_AGE_AND_SELF_SERVICE_BBQ | Gia đình 2 người lớn + 1 bé 12 tuổi & hỏi đặt BBQ -> tính bé 12 tuổi như người lớn, BBQ chỉ cho mượn bếp (than & đồ ăn khách tự túc) | PASS |
 | S11_ANGRY_COMPLAINT_PAUSE | Khách bức xúc đòi gặp quản lý -> xin lỗi `anh/chị` – `em`, gọi `request_human_support`, ghi `bot_paused_until = 2026-12-22 10:00:00` | PASS |
 | S12_SILENT_WHILE_BOT_PAUSED | Nhắn tiếp khi `bot_paused_until` còn hiệu lực -> im lặng hoàn toàn (`0` typing_on, `0` tin nhắn, `0` Telegram) | PASS |
+| S14_MULTI_DAY_SINGLE_NIGHT_SHORTAGE | Đoàn 8 khách hỏi `25/12 → 28/12`, chỉ đêm `26/12` thiếu phòng -> báo ngay không đủ phòng cho cả kỳ, không chào phòng lẻ | PASS |
 
 ---
 
@@ -111,6 +115,9 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
    - *Cách sửa*: Thêm cơ chế **per-PSID debounce coalescer** (`MESSAGE_DEBOUNCE_MS = 350ms`) trong `handleIncomingCustomerMessage` ([src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js)).
 9. **AI cộng lặp phụ thu nhận sớm (`S08`) & chưa gọi `request_human_support` cho tiệc BBQ đặc biệt (`S09`)**
    - *Cách sửa*: Trả thêm trường `base_room_total` + `price_note` từ `toolCheckAvailability`, làm rõ mô tả `request_human_support` và quy tắc tính tổng tiền / escalation trong `buildSystemInstruction` ([src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js)).
+10. **Kiểm tra phòng nhiều ngày chưa chặn triệt để khi thiếu 1 đêm lẻ, lỗi đè `unit_no` nhập tay, `suggestedCheckIn` gây hiểu nhầm và regex `"sau X ... trước Y"`**
+    - *Nguyên nhân*: `check_availability` thiếu `rooms_needed` và chưa quét từng đêm trong toàn bộ kỳ lưu trú; `findAvailableUnits` gom các dòng trùng/trống `unit_no` nhập tay vào chung 1 key của `busySet` và chưa hỗ trợ ngày dạng `DD/MM/YYYY`; `suggestedCheckIn` vẫn trả về cho xung đột nhiều ngày ở giữa kỳ; `extractRuleTimeWindow` khớp nhầm `beforeMatch`/`afterMatch` thay vì cặp `"sau 05:00 sáng (đến trước 14:00)"`.
+    - *Cách sửa*: Thêm `evaluateStayAvailability`, parse `DD/MM/YYYY` + mặc định `14:00`/`12:00`, xử lý `unassignedOverflow` khóa đủ số căn thực tế, chỉ trả `suggestedCheckIn` khi trùng dọn phòng cùng ngày và còn trống `[soonestMs, reqOutMs]`, ưu tiên regex `afterBeforeMatch` (`startExclusive: true`) trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js); bổ sung `rooms_needed` và chặn trả `available_rooms: []` khi `!stayEval.isSufficientForFullStay` trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js).
 
 ---
 

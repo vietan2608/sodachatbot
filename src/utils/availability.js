@@ -140,7 +140,21 @@ export function parseVnDateTime(value) {
     throw new Error(`Invalid date/time value: ${value}`);
   }
 
-  const raw = value.trim();
+  let raw = value.trim();
+
+  // Support DD/MM/YYYY and DD/MM/YYYY HH:mm(:ss)? -> YYYY-MM-DD...
+  const dmyMatch = raw.match(
+    /^(\d{2})\/(\d{2})\/(\d{4})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (dmyMatch) {
+    const [, dd, mm, yyyy, hh, min, ss] = dmyMatch;
+    const datePart = `${yyyy}-${mm}-${dd}`;
+    if (hh !== undefined) {
+      raw = `${datePart} ${hh}:${min}${ss !== undefined ? `:${ss}` : ''}`;
+    } else {
+      raw = datePart;
+    }
+  }
 
   // Strict check for YYYY-MM-DD prefix
   const dateMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/);
@@ -301,9 +315,71 @@ export function getRoomGuestLimits(room) {
   };
 }
 
+function normalizeBookingDateTime(value, defaultTime) {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  const dmyDateOnly = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (dmyDateOnly) {
+    return `${dmyDateOnly[3]}-${dmyDateOnly[2]}-${dmyDateOnly[1]} ${defaultTime}`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed} ${defaultTime}`;
+  }
+  return trimmed;
+}
+
+function normalizeBookingInterval(booking) {
+  return {
+    checkIn: normalizeBookingDateTime(booking.check_in, '14:00'),
+    checkOut: normalizeBookingDateTime(booking.check_out, '12:00'),
+  };
+}
+
+function computeBusyUnitsForWindow({
+  allUnits,
+  normalizedBookings,
+  reqInMs,
+  reqOutMs,
+  bufferMs,
+}) {
+  const busySet = new Set();
+  let unassignedOverflow = 0;
+  const earliestFreeCandidates = [];
+
+  for (const item of normalizedBookings) {
+    const overlaps = reqInMs < item.existingOutMs + bufferMs && reqOutMs > item.existingInMs;
+    if (!overlaps) continue;
+
+    if (item.unitNo && allUnits.includes(item.unitNo) && !busySet.has(item.unitNo)) {
+      busySet.add(item.unitNo);
+    } else {
+      unassignedOverflow += 1;
+    }
+
+    const readyMs = item.existingOutMs + bufferMs;
+    if (readyMs > reqInMs) {
+      earliestFreeCandidates.push(readyMs);
+    }
+  }
+
+  if (unassignedOverflow > 0) {
+    let remaining = unassignedOverflow;
+    for (const unit of allUnits) {
+      if (remaining <= 0) break;
+      if (!busySet.has(unit)) {
+        busySet.add(unit);
+        remaining -= 1;
+      }
+    }
+  }
+
+  return { busySet, earliestFreeCandidates };
+}
+
 /**
  * Find available and busy unit numbers for a room in the requested interval.
- * Respects per-room cleaning_buffer_hrs and provides suggestedCheckIn when blocked by buffer/overlap.
+ * Respects per-room cleaning_buffer_hrs, handles blank/duplicate manual unit_no
+ * via overflow locking, and provides suggestedCheckIn only for same-day buffer conflicts.
  */
 export function findAvailableUnits({
   room,
@@ -327,33 +403,27 @@ export function findAvailableUnits({
   const bufferMs = effectiveBufferHrs * MS_PER_HOUR;
   const currentNowMs = typeof now === 'number' ? now : parseVnDateTime(now);
   const allUnits = resolveRoomUnits(room);
-  const busySet = new Set();
-  const earliestFreeCandidates = [];
 
   const relevantBookings = bookings.filter(
     (b) => String(b.room_id).trim() === String(room.room_id).trim() && isBookingActive(b, currentNowMs)
   );
 
-  for (const booking of relevantBookings) {
-    const overlaps = hasScheduleOverlap({
-      reqIn: checkIn,
-      reqOut: checkOut,
-      existingIn: booking.check_in,
-      existingOut: booking.check_out,
-      cleaningBufferHrs: effectiveBufferHrs,
-    });
+  const normalizedBookings = relevantBookings.map((booking) => {
+    const interval = normalizeBookingInterval(booking);
+    return {
+      unitNo: booking.unit_no ? String(booking.unit_no).trim() : '',
+      existingInMs: parseVnDateTime(interval.checkIn),
+      existingOutMs: parseVnDateTime(interval.checkOut),
+    };
+  });
 
-    if (overlaps) {
-      const unitNo = booking.unit_no ? String(booking.unit_no).trim() : allUnits[0];
-      busySet.add(unitNo);
-
-      const existingOutMs = parseVnDateTime(booking.check_out);
-      const readyMs = existingOutMs + bufferMs;
-      if (readyMs > reqInMs) {
-        earliestFreeCandidates.push(readyMs);
-      }
-    }
-  }
+  const { busySet, earliestFreeCandidates } = computeBusyUnitsForWindow({
+    allUnits,
+    normalizedBookings,
+    reqInMs,
+    reqOutMs,
+    bufferMs,
+  });
 
   const availableUnits = allUnits.filter((u) => !busySet.has(u));
   const busyUnits = allUnits.filter((u) => busySet.has(u));
@@ -361,7 +431,20 @@ export function findAvailableUnits({
   let suggestedCheckIn;
   if (availableUnits.length === 0 && earliestFreeCandidates.length > 0) {
     const soonestMs = Math.min(...earliestFreeCandidates);
-    suggestedCheckIn = formatVnDateTime(soonestMs).slice(0, 16); // YYYY-MM-DD HH:mm
+    const sameDay =
+      getVnDateParts(soonestMs).dateStr === getVnDateParts(reqInMs).dateStr;
+    if (sameDay && soonestMs < reqOutMs) {
+      const recheck = computeBusyUnitsForWindow({
+        allUnits,
+        normalizedBookings,
+        reqInMs: soonestMs,
+        reqOutMs,
+        bufferMs,
+      });
+      if (recheck.busySet.size < allUnits.length) {
+        suggestedCheckIn = formatVnDateTime(soonestMs).slice(0, 16); // YYYY-MM-DD HH:mm
+      }
+    }
   }
 
   return {
@@ -370,6 +453,136 @@ export function findAvailableUnits({
     busyUnits,
     cleaningBufferHrs: effectiveBufferHrs,
     ...(suggestedCheckIn ? { suggestedCheckIn } : {}),
+  };
+}
+
+/**
+ * Evaluate full-stay availability night by night AND continuously across [checkIn, checkOut].
+ * If even ONE single night has 0 free units, fewer than roomsNeeded free units,
+ * or total max capacity < guests, that date is recorded in insufficientDates and
+ * isSufficientForFullStay is false.
+ */
+export function evaluateStayAvailability({
+  rooms = [],
+  bookings = [],
+  checkIn,
+  checkOut,
+  guests = 1,
+  roomsNeeded = 1,
+  now = nowMs(),
+}) {
+  const reqInMs = parseVnDateTime(checkIn);
+  const reqOutMs = parseVnDateTime(checkOut);
+  if (reqOutMs <= reqInMs) {
+    throw new Error('checkOut must be strictly after checkIn');
+  }
+
+  const guestCount = Number(guests) > 0 ? Number(guests) : 1;
+  const neededRooms = Number(roomsNeeded) > 0 ? Math.floor(Number(roomsNeeded)) : 1;
+
+  const activeRooms = (rooms || []).filter((room) => {
+    if (!room?.room_id) return false;
+    return (
+      room.is_active === undefined ||
+      room.is_active === '' ||
+      String(room.is_active).trim().toUpperCase() === 'TRUE'
+    );
+  });
+
+  const inParts = getVnDateParts(reqInMs);
+  const outParts = getVnDateParts(reqOutMs);
+  const inDayMs = parseVnDateTime(inParts.dateStr);
+  const outDayMs = parseVnDateTime(outParts.dateStr);
+  const diffDays = Math.round((outDayMs - inDayMs) / MS_PER_DAY);
+  const nights = Math.max(1, diffDays);
+
+  const perNightSummary = [];
+  const insufficientDates = [];
+
+  for (let i = 0; i < nights; i += 1) {
+    const dateStr = addVnDays(inParts.dateStr, i);
+    const nextDateStr = addVnDays(inParts.dateStr, i + 1);
+    const nightIn = i === 0 ? checkIn : `${dateStr} 14:00`;
+    const nightOut = i === nights - 1 ? checkOut : `${nextDateStr} 12:00`;
+
+    let totalFreeUnits = 0;
+    let standardCapacity = 0;
+    let maxCapacity = 0;
+
+    for (const room of activeRooms) {
+      const { baseMaxGuests, maxAllowedGuests } = getRoomGuestLimits(room);
+      const avail = findAvailableUnits({
+        room,
+        bookings,
+        checkIn: nightIn,
+        checkOut: nightOut,
+        now,
+      });
+      const freeCount = avail.availableUnits.length;
+      totalFreeUnits += freeCount;
+      standardCapacity += freeCount * baseMaxGuests;
+      maxCapacity += freeCount * maxAllowedGuests;
+    }
+
+    const insufficient =
+      totalFreeUnits === 0 || totalFreeUnits < neededRooms || guestCount > maxCapacity;
+    if (insufficient) {
+      insufficientDates.push(dateStr);
+    }
+
+    perNightSummary.push({
+      date: dateStr,
+      check_in: nightIn,
+      check_out: nightOut,
+      totalFreeUnits,
+      standardCapacity,
+      maxCapacity,
+      insufficient,
+    });
+  }
+
+  let continuousTotalUnits = 0;
+  let continuousStandardCapacity = 0;
+  let continuousMaxCapacity = 0;
+  const roomAvailabilities = [];
+
+  for (const room of activeRooms) {
+    const { baseMaxGuests, maxAllowedGuests, mattressPolicy } = getRoomGuestLimits(room);
+    const availability = findAvailableUnits({
+      room,
+      bookings,
+      checkIn,
+      checkOut,
+      now,
+    });
+    const freeCount = availability.availableUnits.length;
+    continuousTotalUnits += freeCount;
+    continuousStandardCapacity += freeCount * baseMaxGuests;
+    continuousMaxCapacity += freeCount * maxAllowedGuests;
+    roomAvailabilities.push({
+      room,
+      availability,
+      baseMaxGuests,
+      maxAllowedGuests,
+      mattressPolicy,
+    });
+  }
+
+  const isSufficientForFullStay =
+    insufficientDates.length === 0 &&
+    continuousTotalUnits > 0 &&
+    continuousTotalUnits >= neededRooms &&
+    continuousMaxCapacity >= guestCount;
+
+  return {
+    nights,
+    perNightSummary,
+    insufficientDates,
+    isSufficientForFullStay,
+    continuousTotalUnits,
+    continuousStandardCapacity,
+    continuousMaxCapacity,
+    roomAvailabilities,
   };
 }
 
@@ -425,6 +638,24 @@ function extractRuleTimeWindow(rule, ruleType) {
     const eM = rangeMatch[4] ? Number(rangeMatch[4]) : 0;
     if (sH <= 23 && eH <= 23 && sM <= 59 && eM <= 59) {
       return { startMin: sH * 60 + sM, endMin: eH * 60 + eM, isExplicit: true };
+    }
+  }
+
+  const afterBeforeMatch = note.match(
+    /sau\s*(\d{1,2})(?:h|:(\d{2}))?.*?(?:đến\s*)?trước\s*(\d{1,2})(?:h|:(\d{2}))?/i
+  );
+  if (afterBeforeMatch) {
+    const sH = Number(afterBeforeMatch[1]);
+    const sM = afterBeforeMatch[2] ? Number(afterBeforeMatch[2]) : 0;
+    const eH = Number(afterBeforeMatch[3]);
+    const eM = afterBeforeMatch[4] ? Number(afterBeforeMatch[4]) : 0;
+    if (sH <= 23 && eH <= 23 && sM <= 59 && eM <= 59) {
+      return {
+        startMin: sH * 60 + sM,
+        endMin: eH * 60 + eM,
+        isExplicit: true,
+        startExclusive: true,
+      };
     }
   }
 
@@ -489,10 +720,13 @@ function findMatchingTimeRule(rules, ruleType, roomId, timeStr) {
     .map((r) => {
       const win = extractRuleTimeWindow(r, ruleType);
       if (!win) return null;
+      const afterStart = win.startExclusive
+        ? targetMin > win.startMin
+        : targetMin >= win.startMin;
       const inRange =
         ruleType === 'EARLY_CHECKIN'
-          ? targetMin >= win.startMin && (targetMin < win.endMin || win.endMin >= 23 * 60 + 59)
-          : targetMin >= win.startMin && targetMin <= win.endMin;
+          ? afterStart && (targetMin < win.endMin || win.endMin >= 23 * 60 + 59)
+          : afterStart && targetMin <= win.endMin;
       const boundaryFallback =
         ruleType === 'EARLY_CHECKIN' && targetMin === win.endMin;
       if (!inRange && !boundaryFallback) return null;

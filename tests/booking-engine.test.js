@@ -9,6 +9,7 @@ import {
 import {
   parseVnDateTime,
   findAvailableUnits,
+  evaluateStayAvailability,
   calculateStayPrice,
 } from '../src/utils/availability.js';
 import {
@@ -870,5 +871,251 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(pricing.earlyCheckInSurcharge, 250000);
     assert.equal(pricing.lateCheckOutSurcharge, 250000);
     assert.equal(pricing.totalPrice, 1000000);
+  });
+
+  it('TC30: full-stay check flags single-night shortage (guests & rooms_needed) and parses DD/MM/YYYY bookings', async () => {
+    useSandbox({
+      bookings: [
+        {
+          booking_id: 'BK-NYE-1',
+          room_id: 'DL-MAY',
+          unit_no: '1',
+          check_in: '31/12/2026',
+          check_out: '01/01/2027',
+          status: 'CONFIRMED',
+        },
+        {
+          booking_id: 'BK-NYE-2',
+          room_id: 'DL-MAY',
+          unit_no: '2',
+          check_in: '2026-12-31 14:00:00',
+          check_out: '2027-01-01 12:00:00',
+          status: 'CONFIRMED',
+        },
+        {
+          booking_id: 'BK-NYE-3',
+          room_id: 'DON-LUX',
+          unit_no: '1',
+          check_in: '2026-12-31 14:00:00',
+          check_out: '2027-01-01 12:00:00',
+          status: 'CONFIRMED',
+        },
+        {
+          booking_id: 'BK-NYE-4',
+          room_id: 'DOI-3NG',
+          unit_no: '1',
+          check_in: '2026-12-31 14:00:00',
+          check_out: '2027-01-01 12:00:00',
+          status: 'CONFIRMED',
+        },
+        {
+          booking_id: 'BK-NYE-5',
+          room_id: 'DL-VILLA',
+          unit_no: '1',
+          check_in: '2026-12-31 14:00:00',
+          check_out: '2027-01-01 12:00:00',
+          status: 'CONFIRMED',
+        },
+      ],
+    });
+
+    const byGuests = await toolCheckAvailability({
+      check_in: '2026-12-29 14:00',
+      check_out: '2027-01-02 12:00',
+      guests: 10,
+    });
+    assert.equal(byGuests.available_count, 0);
+    assert.equal(byGuests.insufficient_for_full_stay, true);
+    assert.ok(byGuests.insufficient_dates.includes('2026-12-31'));
+    assert.deepEqual(byGuests.available_rooms, []);
+
+    const byRooms = await toolCheckAvailability({
+      check_in: '2026-12-29 14:00',
+      check_out: '2027-01-02 12:00',
+      guests: 2,
+      rooms_needed: 4,
+    });
+    assert.equal(byRooms.available_count, 0);
+    assert.equal(byRooms.insufficient_for_full_stay, true);
+    assert.ok(byRooms.insufficient_dates.includes('2026-12-31'));
+    assert.deepEqual(byRooms.available_rooms, []);
+  });
+
+  it('TC31: manual duplicate/blank unit_no overflow locks all units and split-night block rejects full stay', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-MAY'); // total_units = 2
+    const now = parseVnDateTime(DEFAULT_NOW_VN);
+
+    const dupUnits = findAvailableUnits({
+      room,
+      checkIn: '2026-12-25 14:00',
+      checkOut: '2026-12-26 12:00',
+      now,
+      bookings: [
+        {
+          booking_id: 'BK-DUP-1',
+          room_id: 'DL-MAY',
+          unit_no: '1',
+          check_in: '2026-12-25 14:00',
+          check_out: '2026-12-26 12:00',
+          status: 'CONFIRMED',
+        },
+        {
+          booking_id: 'BK-DUP-2',
+          room_id: 'DL-MAY',
+          unit_no: '1',
+          check_in: '2026-12-25 14:00',
+          check_out: '2026-12-26 12:00',
+          status: 'CONFIRMED',
+        },
+      ],
+    });
+    assert.equal(dupUnits.available, false);
+    assert.deepEqual(dupUnits.availableUnits, []);
+
+    const blankUnits = findAvailableUnits({
+      room,
+      checkIn: '2026-12-25 14:00',
+      checkOut: '2026-12-26 12:00',
+      now,
+      bookings: [
+        {
+          booking_id: 'BK-BL-1',
+          room_id: 'DL-MAY',
+          unit_no: '',
+          check_in: '25/12/2026',
+          check_out: '26/12/2026',
+          status: 'CONFIRMED',
+        },
+        {
+          booking_id: 'BK-BL-2',
+          room_id: 'DL-MAY',
+          unit_no: '',
+          check_in: '25/12/2026',
+          check_out: '26/12/2026',
+          status: 'CONFIRMED',
+        },
+      ],
+    });
+    assert.equal(blankUnits.available, false);
+    assert.deepEqual(blankUnits.availableUnits, []);
+
+    const splitBookings = [
+      {
+        booking_id: 'BK-SP-1',
+        room_id: 'DL-MAY',
+        unit_no: '1',
+        check_in: '2026-12-25 14:00',
+        check_out: '2026-12-26 12:00',
+        status: 'CONFIRMED',
+      },
+      {
+        booking_id: 'BK-SP-2',
+        room_id: 'DL-MAY',
+        unit_no: '2',
+        check_in: '2026-12-26 14:00',
+        check_out: '2026-12-28 12:00',
+        status: 'CONFIRMED',
+      },
+    ];
+    const splitCheck = findAvailableUnits({
+      room,
+      checkIn: '2026-12-25 14:00',
+      checkOut: '2026-12-28 12:00',
+      now,
+      bookings: splitBookings,
+    });
+    assert.equal(splitCheck.available, false);
+
+    const stayEval = evaluateStayAvailability({
+      rooms: [room],
+      bookings: splitBookings,
+      checkIn: '2026-12-25 14:00',
+      checkOut: '2026-12-28 12:00',
+      guests: 2,
+      now,
+    });
+    assert.equal(stayEval.isSufficientForFullStay, false);
+    assert.equal(stayEval.continuousTotalUnits, 0);
+  });
+
+  it('TC32: omits suggestedCheckIn for multi-day middle conflicts and parses "sau X ... trước Y" early check-in rules', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG'); // 1 unit, weekday 500k
+    const now = parseVnDateTime(DEFAULT_NOW_VN);
+
+    const middleConflict = findAvailableUnits({
+      room,
+      checkIn: '2026-12-24 14:00',
+      checkOut: '2026-12-28 12:00',
+      now,
+      bookings: [
+        {
+          booking_id: 'BK-MID',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-25 14:00',
+          check_out: '2026-12-27 12:00',
+          status: 'CONFIRMED',
+        },
+      ],
+    });
+    assert.equal(middleConflict.available, false);
+    assert.equal(middleConflict.suggestedCheckIn, undefined);
+
+    const liveRules = [
+      {
+        rule_type: 'EARLY_CHECKIN',
+        start_date: '',
+        end_date: '',
+        room_id: 'ALL',
+        surcharge_type: 'PERCENT',
+        value: '100',
+        note: 'Check-in sớm trước 03:00 sáng: phụ thu 100% tiền phòng',
+      },
+      {
+        rule_type: 'EARLY_CHECKIN',
+        start_date: '',
+        end_date: '',
+        room_id: 'ALL',
+        surcharge_type: 'PERCENT',
+        value: '50',
+        note: 'Check-in sớm từ 03:00 đến 05:00 sáng: phụ thu 50% tiền phòng',
+      },
+      {
+        rule_type: 'EARLY_CHECKIN',
+        start_date: '',
+        end_date: '',
+        room_id: 'ALL',
+        surcharge_type: 'PERCENT',
+        value: '30',
+        note: 'Check-in sớm sau 05:00 sáng (đến trước 14:00): phụ thu 30% tiền phòng',
+      },
+    ];
+
+    const at0800 = calculateStayPrice({
+      room,
+      checkIn: '2026-12-23 08:00',
+      checkOut: '2026-12-24 12:00',
+      guests: 2,
+      pricingRules: liveRules,
+    });
+    assert.equal(at0800.earlyCheckInSurcharge, 150000);
+
+    const at0500 = calculateStayPrice({
+      room,
+      checkIn: '2026-12-23 05:00',
+      checkOut: '2026-12-24 12:00',
+      guests: 2,
+      pricingRules: liveRules,
+    });
+    assert.equal(at0500.earlyCheckInSurcharge, 250000);
+
+    const at0200 = calculateStayPrice({
+      room,
+      checkIn: '2026-12-23 02:00',
+      checkOut: '2026-12-24 12:00',
+      guests: 2,
+      pricingRules: liveRules,
+    });
+    assert.equal(at0200.earlyCheckInSurcharge, 500000);
   });
 });

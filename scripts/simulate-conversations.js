@@ -477,6 +477,90 @@ const SCENARIOS = [
       }
     },
   },
+  {
+    id: 'S14_MULTI_DAY_SINGLE_NIGHT_SHORTAGE',
+    title: 'Đoàn 8 khách hỏi 25/12 -> 28/12, chỉ đêm 26/12 thiếu phòng -> báo ngay không đủ phòng, không chào phòng lẻ',
+    async run() {
+      const sb = createHomestaySandbox({
+        now: '2026-12-22 09:00:00',
+        bookings: [
+          {
+            booking_id: 'BK-26-1',
+            room_id: 'DL-MAY',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            status: 'CONFIRMED',
+          },
+          {
+            booking_id: 'BK-26-2',
+            room_id: 'DL-MAY',
+            unit_no: '2',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            status: 'CONFIRMED',
+          },
+          {
+            booking_id: 'BK-26-3',
+            room_id: 'DON-LUX',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            status: 'CONFIRMED',
+          },
+          {
+            booking_id: 'BK-26-4',
+            room_id: 'DOI-3NG',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            status: 'CONFIRMED',
+          },
+          {
+            booking_id: 'BK-26-5',
+            room_id: 'DL-VILLA',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            status: 'CONFIRMED',
+          },
+        ],
+      });
+      setMessageDebounceMs(0);
+      const psid = 'sim_s14';
+      try {
+        await handleIncomingCustomerMessage({
+          psid,
+          text: 'Chào em, đoàn anh 8 người lớn muốn đặt phòng từ 25/12 đến 28/12/2026, bên em còn đủ phòng không?',
+        });
+        const reply = sb.getMessengerTexts(psid).join('\n');
+        const lower = reply.toLowerCase();
+
+        assert(
+          lower.includes('không đủ') ||
+            lower.includes('không có đủ') ||
+            lower.includes('hết phòng') ||
+            lower.includes('không còn đủ'),
+          `Expected clear insufficient/no-room response, got: ${reply}`
+        );
+        assert(
+          !/(đồi thông|săn mây|luxury|double nhỏ|villa gia đình)/i.test(reply),
+          `Should NOT pitch partial-stay rooms when 1 night is short, got: ${reply}`
+        );
+        assert(
+          !/(DL-THONG|DL-MAY|DON-LUX|DOI-3NG|DL-VILLA)/.test(reply),
+          `Should NOT expose internal room_id, got: ${reply}`
+        );
+        assert(
+          !lower.includes('chỗ lưu trú khác'),
+          `Should NOT suggest other accommodations, got: ${reply}`
+        );
+        return { replies: sb.getMessengerTexts(psid) };
+      } finally {
+        sb.teardown();
+      }
+    },
+  },
 ];
 
 async function main() {
