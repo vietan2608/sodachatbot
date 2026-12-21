@@ -1,0 +1,274 @@
+const GRAPH_API_VERSION = 'v27.0';
+const GRAPH_API_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
+
+function getPageAccessToken() {
+  const token = process.env.FB_PAGE_ACCESS_TOKEN;
+  if (!token) {
+    throw new Error('Missing FB_PAGE_ACCESS_TOKEN environment variable');
+  }
+  return token;
+}
+
+/**
+ * Truncate text safely to at most maxLen characters (default 80 for Generic Template).
+ *
+ * @param {string} text
+ * @param {number} [maxLen=80]
+ * @returns {string}
+ */
+export function truncateText(text, maxLen = 80) {
+  const str = String(text ?? '').trim();
+  if (str.length <= maxLen) return str;
+  return `${str.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+}
+
+async function callSendApi(payload) {
+  const token = getPageAccessToken();
+  const url = `${GRAPH_API_BASE}/me/messages?access_token=${encodeURIComponent(token)}`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const errMsg = data?.error?.message || res.statusText || 'Unknown Messenger API error';
+    throw new Error(`Messenger API error (${res.status}): ${errMsg}`);
+  }
+  return data;
+}
+
+/**
+ * Send sender_action (e.g. 'typing_on', 'typing_off', 'mark_seen') in a separate request.
+ *
+ * @param {string} psid
+ * @param {'typing_on'|'typing_off'|'mark_seen'} [action='typing_on']
+ */
+export async function sendSenderAction(psid, action = 'typing_on') {
+  return callSendApi({
+    recipient: { id: String(psid) },
+    sender_action: action,
+  });
+}
+
+/**
+ * Convenience wrapper for typing_on indicator.
+ *
+ * @param {string} psid
+ */
+export async function sendTypingOn(psid) {
+  return sendSenderAction(psid, 'typing_on');
+}
+
+/**
+ * Send a text message with messaging_type: 'RESPONSE'.
+ *
+ * @param {string} psid
+ * @param {string} text
+ */
+export async function sendText(psid, text) {
+  return callSendApi({
+    recipient: { id: String(psid) },
+    messaging_type: 'RESPONSE',
+    message: {
+      text: String(text),
+    },
+  });
+}
+
+/**
+ * Send a reusable Meta attachment_id of a given type ('image' | 'video').
+ *
+ * @param {string} psid
+ * @param {'image'|'video'} type
+ * @param {string} attachmentId
+ */
+async function sendAttachmentById(psid, type, attachmentId) {
+  return callSendApi({
+    recipient: { id: String(psid) },
+    messaging_type: 'RESPONSE',
+    message: {
+      attachment: {
+        type,
+        payload: {
+          attachment_id: String(attachmentId),
+        },
+      },
+    },
+  });
+}
+
+/**
+ * Send a single image using a reusable Meta attachment_id.
+ *
+ * @param {string} psid
+ * @param {string} attachmentId
+ */
+export async function sendImageByAttachmentId(psid, attachmentId) {
+  return sendAttachmentById(psid, 'image', attachmentId);
+}
+
+/**
+ * Send a single video using a reusable Meta attachment_id.
+ *
+ * @param {string} psid
+ * @param {string} attachmentId
+ */
+export async function sendVideoByAttachmentId(psid, attachmentId) {
+  return sendAttachmentById(psid, 'video', attachmentId);
+}
+
+/**
+ * Send a single image using a direct public URL.
+ *
+ * @param {string} psid
+ * @param {string} imageUrl
+ */
+export async function sendImageUrl(psid, imageUrl) {
+  return callSendApi({
+    recipient: { id: String(psid) },
+    messaging_type: 'RESPONSE',
+    message: {
+      attachment: {
+        type: 'image',
+        payload: {
+          url: String(imageUrl),
+          is_reusable: false,
+        },
+      },
+    },
+  });
+}
+
+/**
+ * Upload an image Buffer to Messenger Attachment Upload API and send it to the user.
+ *
+ * @param {string} psid
+ * @param {Buffer|Uint8Array} buffer
+ * @param {string} [filename='qr.png']
+ * @param {string} [mimeType='image/png']
+ */
+export async function sendImageFromBuffer(
+  psid,
+  buffer,
+  filename = 'qr.png',
+  mimeType = 'image/png'
+) {
+  const token = getPageAccessToken();
+  const pageId = process.env.FB_PAGE_ID || 'me';
+  const url = `${GRAPH_API_BASE}/${encodeURIComponent(pageId)}/message_attachments?access_token=${encodeURIComponent(token)}`;
+
+  const formData = new FormData();
+  formData.append(
+    'message',
+    JSON.stringify({
+      attachment: {
+        type: 'image',
+        payload: {
+          is_reusable: false,
+        },
+      },
+    })
+  );
+  formData.append('filedata', new Blob([buffer], { type: mimeType }), filename);
+
+  const res = await fetch(url, {
+    method: 'POST',
+    body: formData,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.attachment_id) {
+    const errMsg = data?.error?.message || res.statusText || 'Attachment upload failed';
+    throw new Error(`Messenger Attachment Upload error (${res.status}): ${errMsg}`);
+  }
+
+  return sendImageByAttachmentId(psid, data.attachment_id);
+}
+
+/**
+ * Send multiple images in sequence using reusable attachment_ids.
+ *
+ * @param {string} psid
+ * @param {string[]} attachmentIds
+ */
+export async function sendMultipleImages(psid, attachmentIds = []) {
+  const ids = attachmentIds.map((id) => String(id).trim()).filter(Boolean);
+  const results = [];
+  for (const attachmentId of ids) {
+    const res = await sendImageByAttachmentId(psid, attachmentId);
+    results.push(res);
+  }
+  return results;
+}
+
+/**
+ * Send multiple videos in sequence using reusable attachment_ids.
+ *
+ * @param {string} psid
+ * @param {string[]} attachmentIds
+ */
+export async function sendMultipleVideos(psid, attachmentIds = []) {
+  const ids = attachmentIds.map((id) => String(id).trim()).filter(Boolean);
+  const results = [];
+  for (const attachmentId of ids) {
+    const res = await sendVideoByAttachmentId(psid, attachmentId);
+    results.push(res);
+  }
+  return results;
+}
+
+/**
+ * Send a Generic Template Carousel (max 10 cards, title & subtitle <= 80 chars).
+ *
+ * @param {string} psid
+ * @param {Array<{
+ *   title: string,
+ *   subtitle?: string,
+ *   image_url?: string,
+ *   default_action?: object,
+ *   buttons?: Array<object>
+ * }>} cards
+ */
+export async function sendGenericCarousel(psid, cards = []) {
+  if (!Array.isArray(cards) || cards.length === 0) {
+    throw new Error('sendGenericCarousel requires at least 1 card');
+  }
+
+  const elements = cards.slice(0, 10).map((card) => {
+    const element = {
+      title: truncateText(card.title, 80),
+    };
+
+    if (card.subtitle) {
+      element.subtitle = truncateText(card.subtitle, 80);
+    }
+    if (card.image_url) {
+      element.image_url = card.image_url;
+    }
+    if (card.default_action) {
+      element.default_action = card.default_action;
+    }
+    if (Array.isArray(card.buttons) && card.buttons.length > 0) {
+      element.buttons = card.buttons.slice(0, 3);
+    }
+
+    return element;
+  });
+
+  return callSendApi({
+    recipient: { id: String(psid) },
+    messaging_type: 'RESPONSE',
+    message: {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'generic',
+          elements,
+        },
+      },
+    },
+  });
+}

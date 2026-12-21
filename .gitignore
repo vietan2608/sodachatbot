@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Service Account & Credential JSON files
+service-account.json
+*service-account*.json
+*credentials*.json
+*.key.json
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store

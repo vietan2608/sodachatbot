@@ -1,0 +1,23 @@
+{
+  "name": "soda-homestay-chatbot",
+  "version": "1.0.0",
+  "description": "Backend Node.js (Express, ESM) cho chatbot Facebook Messenger homestay Đà Lạt",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test src/utils/availability.test.js",
+    "test:logic": "node --test src/utils/availability.test.js",
+    "upload-images": "node scripts/upload-room-images.js"
+  },
+  "dependencies": {
+    "@google/genai": "^1.52.0",
+    "dotenv": "^16.6.1",
+    "express": "^4.21.2",
+    "googleapis": "^144.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

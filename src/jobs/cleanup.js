@@ -1,0 +1,133 @@
+import { getBookings, getCustomers, updateBookingStatus } from '../services/sheets.js';
+import { sendText } from '../services/messenger.js';
+import { sendTelegramMessage } from '../services/telegram.js';
+import { parseVnDateTime } from '../utils/availability.js';
+import { pendingReceiptBookings } from '../services/ai.js';
+
+const CLEANUP_INTERVAL_MS = 2 * 60 * 1000;
+const MS_24_HOURS = 24 * 60 * 60 * 1000;
+
+let isCleanupRunning = false;
+
+function isAwaitingReceiptReview(booking) {
+  const bookingId = String(booking.booking_id || '').trim();
+  if (pendingReceiptBookings.has(bookingId)) return true;
+  if (String(booking.notes || '').includes('[CHO_DUYET_BIEN_LAI]')) return true;
+  if (String(booking.receipt_status || '').trim().toUpperCase() === 'PENDING_REVIEW') {
+    return true;
+  }
+  return false;
+}
+
+function isWithin24HourWindow(booking, customer, nowMs) {
+  const refTimeStr = customer?.updated_at || booking.updated_at || booking.created_at;
+  if (!refTimeStr) return false;
+  try {
+    const refMs = parseVnDateTime(refTimeStr);
+    return nowMs - refMs >= 0 && nowMs - refMs < MS_24_HOURS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Scan BOOKINGS for expired HOLD rows (excluding those awaiting receipt review),
+ * mark them CANCELLED to free the room unit, notify Telegram, and notify customer if < 24h.
+ */
+export async function runHoldCleanupOnce() {
+  if (isCleanupRunning) return { skipped: true };
+  isCleanupRunning = true;
+
+  try {
+    const nowMs = Date.now();
+    const [bookings, customers] = await Promise.all([
+      getBookings(),
+      getCustomers().catch(() => []),
+    ]);
+
+    const customerByPsid = new Map(
+      customers.map((c) => [String(c.psid || '').trim(), c])
+    );
+
+    const expiredHolds = bookings.filter((b) => {
+      if (String(b.status || '').trim().toUpperCase() !== 'HOLD') return false;
+      if (!b.hold_expires_at || !String(b.hold_expires_at).trim()) return false;
+      if (isAwaitingReceiptReview(b)) return false;
+
+      try {
+        return nowMs >= parseVnDateTime(b.hold_expires_at);
+      } catch {
+        return false;
+      }
+    });
+
+    if (expiredHolds.length === 0) {
+      return { cleaned: 0 };
+    }
+
+    const managerChatId =
+      process.env.TELEGRAM_MANAGER_CHAT_ID ||
+      process.env.TELEGRAM_ADMIN_CHAT_ID ||
+      '-5307366345';
+
+    let cleanedCount = 0;
+
+    for (const booking of expiredHolds) {
+      const existingNote = String(booking.notes || '').trim();
+      const autoNote = existingNote
+        ? `${existingNote} [AUTO_CANCEL_EXPIRED_HOLD]`
+        : '[AUTO_CANCEL_EXPIRED_HOLD]';
+
+      await updateBookingStatus(booking.booking_id, {
+        status: 'CANCELLED',
+        notes: autoNote,
+      });
+
+      cleanedCount += 1;
+
+      await sendTelegramMessage(
+        managerChatId,
+        `⏱️ Tự động nhả phòng đơn quá hạn giữ chỗ <code>${booking.booking_id}</code> (Phòng ${booking.room_id} - Căn ${booking.unit_no}, khách ${booking.customer_name || booking.guest_name || 'N/A'}).`,
+        { parseMode: 'HTML' }
+      ).catch((err) => {
+        console.warn('[Cleanup] Telegram notify failed:', err.message);
+      });
+
+      const psid = String(booking.psid || '').trim();
+      const customer = customerByPsid.get(psid);
+      if (psid && isWithin24HourWindow(booking, customer, nowMs)) {
+        await sendText(
+          psid,
+          `Dạ mã đơn giữ chỗ ${booking.booking_id} của mình đã quá hạn 20 phút nên hệ thống tự động nhả phòng rồi ạ. Nếu mình vẫn muốn đặt phòng, bạn nhắn lại giúp em để em kiểm tra và giữ lại cho mình nhé!`
+        ).catch((err) => {
+          console.warn(`[Cleanup] Messenger notify failed for ${psid}:`, err.message);
+        });
+      }
+    }
+
+    return { cleaned: cleanedCount };
+  } finally {
+    isCleanupRunning = false;
+  }
+}
+
+/**
+ * Start the recurring 2-minute HOLD cleanup interval.
+ *
+ * @param {number} [intervalMs=120000]
+ * @returns {NodeJS.Timeout}
+ */
+export function startHoldCleanupJob(intervalMs = CLEANUP_INTERVAL_MS) {
+  const timer = setInterval(() => {
+    runHoldCleanupOnce().catch((err) => {
+      console.error('[Cleanup] Hold cleanup job error:', err);
+    });
+  }, intervalMs);
+
+  // Do not block process exit in tests or graceful shutdowns
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  return timer;
+}

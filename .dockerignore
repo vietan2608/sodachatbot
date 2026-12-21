@@ -1,0 +1,12 @@
+node_modules
+.env
+.env.*
+!.env.example
+service-account.json
+*service-account*.json
+*credentials*.json
+*.key.json
+room_images
+.git
+.DS_Store
+*.log
