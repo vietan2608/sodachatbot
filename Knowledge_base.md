@@ -14,7 +14,7 @@
 - Thuê xe máy:
   - Giá thuê: Xe số 120.000đ/ngày; Xe tay ga 150.000đ/ngày.
   - Cách tính ngày: Nhận xe từ 7:00 sáng, trả trước 24:00 cùng ngày tính 1 ngày; trả sau 24:00 đến 12:00 trưa ngày hôm sau tính 1,5 ngày; trả sau 12:00 trưa ngày hôm sau tính 2 ngày.
-  - Nhận xe sớm trước 7:00 sáng: Phụ thu 20.000đ để nhà xe giao xe sớm từ tối hôm trước.
+  - Nhận xe sớm trước 7:00 sáng: Chỉ khi khách hỏi có thể nhận xe sớm hơn 7:00 sáng không mới trả lời là có hỗ trợ và phụ thu 20.000đ để nhà xe giao xe sớm từ tối hôm trước (không tự ý nhắc phần phụ phí 20.000đ này khi khách chỉ hỏi giá thuê xe bình thường).
 - Chính sách thú cưng: Cho phép thú cưng lưu trú cùng khách (thú cưng phải có rọ mõm hoặc dây dắt khi ở khu vực chung như hành lang, sân thượng, sân vườn). Khách hàng cần cam kết giữ gìn vệ sinh và đồ đạc trong phòng; nếu có vấn đề phát sinh, homestay xin phép phụ thu tùy theo tình huống để khắc phục.
 - Giải đáp nhanh về phòng & cơ sở vật chất:
   - Cửa sổ: Phòng chỉ có kính lớn để nhìn ra bên ngoài.
