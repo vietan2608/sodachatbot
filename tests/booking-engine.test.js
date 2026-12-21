@@ -1120,7 +1120,7 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(at0200.earlyCheckInSurcharge, 500000);
   });
 
-  it('TC33: live sheet data uses standard max_guests (rejects 9 & 10 guests on 01/01-03/01 and 20 guests on 24/12-28/12, allows single DON-LUX for 4)', async () => {
+  it('TC33: 3-tier check on live sheet data (standard vs extra-mattress proposal vs full sold-out)', async () => {
     const liveRooms = [
       {
         room_id: 'DON-TC',
@@ -1183,47 +1183,95 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       { booking_id: 'DL270107-01', room_id: 'DON-TC', unit_no: '1', check_in: '2027-01-07 14:00:00', check_out: '2027-01-10 12:00:00', guests: '2', status: 'CONFIRMED' },
       { booking_id: 'DL270107-02', room_id: 'DON-VD', unit_no: '2', check_in: '2027-01-07 14:00:00', check_out: '2027-01-10 12:00:00', guests: '4', status: 'CONFIRMED' },
     ];
-    useSandbox({ rooms: liveRooms, bookings: liveBookings });
+    const livePricingRules = [
+      { rule_type: 'HOLIDAY', start_date: '2027-01-01', end_date: '2027-01-02', room_id: 'ALL', surcharge_type: 'PERCENT', value: '50', note: 'Phụ thu lễ cuối năm/Tết Dương lịch' },
+      { rule_type: 'EXTRA_GUEST', start_date: '', end_date: '', room_id: 'ALL', surcharge_type: 'FIXED', value: '150000', note: 'Phụ thu khách phát sinh mỗi người/đêm' },
+    ];
+    useSandbox({ rooms: liveRooms, bookings: liveBookings, pricingRules: livePricingRules });
 
+    // Tier A: 8 guests fits standard capacity
     const for8 = await toolCheckAvailability({
       check_in: '2027-01-01 14:00',
       check_out: '2027-01-03 12:00',
       guests: 8,
     });
     assert.equal(for8.insufficient_for_full_stay, false);
+    assert.equal(Boolean(for8.requires_extra_mattress_proposal), false);
     assert.equal(for8.total_available_capacity, 8);
     assert.equal(for8.available_count, 3);
 
+    // Tier B: 9 & 10 guests exceed standard capacity (8 on 01/01) but fit with DON-LUX extra mattress (10)
     const for9 = await toolCheckAvailability({
       check_in: '2027-01-01 14:00',
       check_out: '2027-01-03 12:00',
       guests: 9,
     });
-    assert.equal(for9.available_count, 0);
-    assert.equal(for9.insufficient_for_full_stay, true);
-    assert.deepEqual(for9.insufficient_dates, ['2027-01-01']);
-    assert.deepEqual(for9.available_rooms, []);
+    assert.equal(for9.insufficient_for_full_stay, false);
+    assert.equal(for9.requires_extra_mattress_proposal, true);
+    assert.deepEqual(for9.standard_shortage_dates, ['2027-01-01']);
+    assert.equal(for9.total_standard_capacity, 8);
+    assert.equal(for9.total_available_capacity, 10);
 
     const for10 = await toolCheckAvailability({
       check_in: '2027-01-01 14:00',
       check_out: '2027-01-03 12:00',
       guests: 10,
     });
-    assert.equal(for10.available_count, 0);
-    assert.equal(for10.insufficient_for_full_stay, true);
-    assert.deepEqual(for10.insufficient_dates, ['2027-01-01']);
-    assert.deepEqual(for10.available_rooms, []);
+    assert.equal(for10.insufficient_for_full_stay, false);
+    assert.equal(for10.requires_extra_mattress_proposal, true);
+    assert.deepEqual(for10.standard_shortage_dates, ['2027-01-01']);
+    assert.equal(for10.total_standard_capacity, 8);
+    assert.equal(for10.total_available_capacity, 10);
+    assert.equal(for10.extra_mattress_proposal.extra_guests_needed, 2);
+    assert.equal(for10.extra_mattress_proposal.total_extra_guest_surcharge, 600000);
+    assert.equal(for10.extra_mattress_proposal.grand_total_price, 7350000);
 
+    // Tier C: 11 & 12 guests exceed even max capacity with extra mattress (10 on 01/01)
+    const for11 = await toolCheckAvailability({
+      check_in: '2027-01-01 14:00',
+      check_out: '2027-01-03 12:00',
+      guests: 11,
+    });
+    assert.equal(for11.available_count, 0);
+    assert.equal(for11.insufficient_for_full_stay, true);
+    assert.equal(for11.exceeds_max_capacity, true);
+    assert.deepEqual(for11.insufficient_dates, ['2027-01-01']);
+    assert.deepEqual(for11.available_rooms, []);
+
+    const for12 = await toolCheckAvailability({
+      check_in: '2027-01-01 14:00',
+      check_out: '2027-01-03 12:00',
+      guests: 12,
+    });
+    assert.equal(for12.available_count, 0);
+    assert.equal(for12.insufficient_for_full_stay, true);
+    assert.equal(for12.exceeds_max_capacity, true);
+    assert.deepEqual(for12.insufficient_dates, ['2027-01-01']);
+    assert.deepEqual(for12.available_rooms, []);
+
+    // 24/12-28/12: 20 guests -> Tier B (stdCap=18, maxCap=21), 22 guests -> Tier C
     const for20 = await toolCheckAvailability({
       check_in: '2026-12-24 14:00',
       check_out: '2026-12-28 12:00',
       guests: 20,
     });
-    assert.equal(for20.available_count, 0);
-    assert.equal(for20.insufficient_for_full_stay, true);
-    assert.deepEqual(for20.insufficient_dates, ['2026-12-25', '2026-12-26']);
-    assert.deepEqual(for20.available_rooms, []);
+    assert.equal(for20.insufficient_for_full_stay, false);
+    assert.equal(for20.requires_extra_mattress_proposal, true);
+    assert.deepEqual(for20.standard_shortage_dates, ['2026-12-25', '2026-12-26']);
+    assert.equal(for20.total_standard_capacity, 18);
+    assert.equal(for20.total_available_capacity, 21);
 
+    const for22 = await toolCheckAvailability({
+      check_in: '2026-12-24 14:00',
+      check_out: '2026-12-28 12:00',
+      guests: 22,
+    });
+    assert.equal(for22.available_count, 0);
+    assert.equal(for22.insufficient_for_full_stay, true);
+    assert.deepEqual(for22.insufficient_dates, ['2026-12-25', '2026-12-26']);
+    assert.deepEqual(for22.available_rooms, []);
+
+    // Specific single room DON-LUX for 4 guests still works directly
     const luxSingle = await toolCheckAvailability({
       check_in: '2027-01-01 14:00',
       check_out: '2027-01-03 12:00',
@@ -1268,10 +1316,14 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(doubleRes.requested_room_unavailable, true);
     assert.deepEqual(doubleRes.requested_room_insufficient_dates, ['2026-12-25', '2026-12-26']);
 
-    // Split-stay conflict: Night 1 free {DON-VD, DON-LUX} (stdCap=4), Night 2 free {DON-TC, DON-LUX} (stdCap=4)
-    // Only DON-LUX is continuously free (continuousStandardCapacity = 2 < 4)
+    // Split-stay conflict on rooms with NO extra mattress (DON-TC x2, DON-VD x1):
+    // Night 1 free {DON-TC#2, DON-VD#1} (cap=4), Night 2 free {DON-TC#1, DON-TC#2} (cap=4)
+    // Only DON-TC#2 is continuously free (continuousStandardCapacity = continuousMaxCapacity = 2 < 4)
     useSandbox({
-      rooms: liveRooms.slice(0, 3),
+      rooms: [
+        { room_id: 'DON-TC', room_name: 'Phòng Tiêu Chuẩn', max_guests: '2', total_units: '2', price_weekday: '450000', price_weekend: '450000', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+        { room_id: 'DON-VD', room_name: 'Phòng View Đồi', max_guests: '2', total_units: '1', price_weekday: '600000', price_weekend: '600000', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      ],
       bookings: [
         { booking_id: 'BK-S1', room_id: 'DON-TC', unit_no: '1', check_in: '2026-12-25 14:00', check_out: '2026-12-26 12:00', guests: '2', status: 'CONFIRMED' },
         { booking_id: 'BK-S2', room_id: 'DON-VD', unit_no: '1', check_in: '2026-12-26 14:00', check_out: '2026-12-27 12:00', guests: '2', status: 'CONFIRMED' },

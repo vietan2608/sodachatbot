@@ -153,7 +153,10 @@ function buildSystemInstruction(psid) {
     '- Khi khách muốn xem phòng hoặc đặt phòng, hãy gọi `check_availability` trước, không bao giờ tự bịa giá hoặc tình trạng phòng.',
     '- Quy tắc kiểm tra TOÀN BỘ khoảng ngày lưu trú (BẮT BUỘC): Khi khách hỏi phòng từ ngày nhận phòng đến ngày trả phòng, PHẢI truyền trọn khoảng thời gian đó trong 1 lần gọi `check_availability` (tuyệt đối KHÔNG tự chia lẻ từng ngày). Nếu khách yêu cầu số lượng phòng cụ thể (ví dụ "cho 4 phòng"), truyền thêm `rooms_needed`.',
     '- BẮT BUỘC GỌI LẠI `check_availability` KHI KHÁCH ĐỔI Ý: Mỗi khi khách thay đổi số lượng người, số lượng phòng, hoặc ngày nhận/trả phòng (ví dụ lượt trước hỏi 8 người, lượt sau đổi thành 10 người), PHẢI gọi lại `check_availability` ngay lập tức — tuyệt đối KHÔNG tự cộng nhẩm hoặc lấy kết quả từ tin nhắn cũ.',
-    '- Quy tắc báo tình trạng phòng (TUYỆT ĐỐI KHÔNG MÂU THUẪN): Nếu `insufficient_for_full_stay === true` hoặc `available_count === 0` (chỉ cần có ít nhất 1 ngày trong khoảng thời gian khách hỏi không đủ phòng hoặc không đủ sức chứa tiêu chuẩn cho đoàn), PHẢI báo ngay cho anh/chị là homestay không có đủ phòng trong khoảng thời gian đó (có thể nêu ngắn gọn ngày bị thiếu phòng theo `insufficient_dates`), TUYỆT ĐỐI KHÔNG tự ý gộp thêm nệm phụ lót sàn để báo đủ phòng và KHÔNG liệt kê hay mời đặt các phòng còn trống lẻ tẻ. Nếu `exceeds_max_capacity === true`, CHỈ thông báo ngắn gọn, lịch sự rằng homestay đã hết phòng cho số lượng khách đó, TUYỆT ĐỐI KHÔNG liệt kê các phòng còn trống. Nếu `requested_room_unavailable === true`, PHẢI báo rõ hạng phòng anh/chị hỏi đã hết/không đủ trong ngày đó (`requested_room_insufficient_dates`) trước rồi mới gợi ý phương án phòng khác trong `available_rooms`.',
+    '- Quy tắc báo tình trạng phòng (TUYỆT ĐỐI KHÔNG MÂU THUẪN — 3 TRƯỜNG HỢP RÕ RÀNG):',
+    '  1. Nếu `insufficient_for_full_stay === true` hoặc `available_count === 0` (thiếu phòng kể cả khi đã tính tối đa lót nệm ở ít nhất 1 ngày, hoặc kẹt chéo đêm): PHẢI báo ngay cho anh/chị là homestay không có đủ phòng / đã hết phòng cho đoàn trong khoảng thời gian đó (có thể nêu ngắn gọn ngày bị thiếu theo `insufficient_dates`), TUYỆT ĐỐI KHÔNG đề xuất lót nệm và KHÔNG liệt kê hay mời đặt các phòng còn trống lẻ tẻ. Nếu `exceeds_max_capacity === true`, CHỈ thông báo ngắn gọn, lịch sự rằng homestay đã hết phòng cho số lượng khách đó, TUYỆT ĐỐI KHÔNG liệt kê các phòng còn trống.',
+    '  2. Nếu `requires_extra_mattress_proposal === true` (vượt sức chứa tiêu chuẩn nhưng vẫn còn phòng hỗ trợ lót nệm phụ 1m2 để nhận đủ đoàn xuyên suốt cả kỳ): PHẢI (a) báo rõ theo giường tiêu chuẩn hiện chỉ đủ cho `total_standard_capacity` khách (nêu ngày bị thiếu tiêu chuẩn theo `standard_shortage_dates` và báo hết phòng đôi nếu `sold_out_double_rooms` có phần tử), (b) chủ động đề xuất phương án lót thêm nệm phụ theo đúng số liệu trong `extra_mattress_proposal.plan_items` (nêu rõ phòng nào lót thêm nệm cho bao nhiêu người, tổng phụ thu thêm người `total_extra_guest_surcharge` và tổng chi phí cả đoàn `grand_total_price`), (c) hỏi anh/chị có đồng ý phương án lót nệm này không.',
+    '  3. Nếu đủ phòng tiêu chuẩn (`insufficient_for_full_stay === false` và không có `requires_extra_mattress_proposal`): tư vấn các hạng phòng trống bình thường. Nếu `requested_room_unavailable === true`, PHẢI báo rõ hạng phòng anh/chị hỏi đã hết/không đủ trong ngày đó (`requested_room_insufficient_dates`) trước rồi mới gợi ý phương án phòng khác trong `available_rooms`.',
     '- Quy tắc khi khách hỏi cho đoàn từ 3 người trở lên: Nếu còn đủ cả hạng phòng đơn và hạng phòng đôi, hãy gợi ý cho anh/chị lựa chọn CẢ hạng phòng đơn (kèm thông tin lót thêm nệm / phụ thu nếu phù hợp) VÀ hạng phòng đôi. Nếu hạng phòng đôi (`DOI-3NG`, `DOI-4NG`) đã hết (`sold_out_double_rooms` có phần tử hoặc không còn phòng đôi trong `available_rooms`), PHẢI báo ngay cho anh/chị là đã hết phòng đôi rồi mới tư vấn phương án phòng đơn.',
     '- Quy tắc tư vấn nệm & ở thêm người (PHẢI TUÂN THỦ CHÍNH XÁC):',
     '  + Tất cả hạng phòng đơn (`DON-TC`, `DON-VD`, `DON-LUX`) đều dùng nệm 1m6. Nếu anh/chị hỏi phòng đơn ở 3 người: báo rõ có phụ thu thêm người (`EXTRA_GUEST` trong `surcharge_policies`) kèm nhắn nhủ khéo léo là giường 1m6 hơi chật cho 3 người lớn, còn 2 người lớn + 1 trẻ em vẫn thoải mái.',
@@ -379,6 +382,86 @@ function formatPerNightReport(perNightSummary) {
   }));
 }
 
+function buildExtraMattressProposal({
+  stdEval,
+  mattressEval,
+  checkIn,
+  checkOut,
+  guestCount,
+  pricingRules,
+}) {
+  const extraGuestsNeeded = Math.max(1, guestCount - mattressEval.continuousStandardCapacity);
+  let remainingExtra = extraGuestsNeeded;
+
+  const freeItems = mattressEval.roomAvailabilities.filter((x) => x.availability.available);
+  const planItems = [];
+  let totalRoomsInPlan = 0;
+  let totalExtraGuestSurcharge = 0;
+  let grandTotalPrice = 0;
+  let grandTotalDeposit = 0;
+
+  for (const { room, availability, baseMaxGuests, maxAllowedGuests, mattressPolicy } of freeItems) {
+    const unitCount = availability.availableUnits.length;
+    const extraCapPerUnit = Math.max(0, maxAllowedGuests - baseMaxGuests);
+    let assignedExtraForRoom = 0;
+    if (remainingExtra > 0 && extraCapPerUnit > 0) {
+      assignedExtraForRoom = Math.min(remainingExtra, unitCount * extraCapPerUnit);
+      remainingExtra -= assignedExtraForRoom;
+    }
+
+    let leftToAssign = assignedExtraForRoom;
+    let subtotalPrice = 0;
+    let subtotalDeposit = 0;
+    let subtotalExtraSurcharge = 0;
+
+    for (let u = 0; u < unitCount; u += 1) {
+      const perUnitExtra = Math.min(leftToAssign, extraCapPerUnit);
+      leftToAssign -= perUnitExtra;
+      const pricing = calculateStayPrice({
+        room,
+        checkIn,
+        checkOut,
+        guests: baseMaxGuests + perUnitExtra,
+        pricingRules,
+      });
+      subtotalPrice += pricing.totalPrice;
+      subtotalDeposit += pricing.depositAmount;
+      subtotalExtraSurcharge += pricing.extraGuestSurcharge;
+    }
+
+    totalRoomsInPlan += unitCount;
+    totalExtraGuestSurcharge += subtotalExtraSurcharge;
+    grandTotalPrice += subtotalPrice;
+    grandTotalDeposit += subtotalDeposit;
+
+    planItems.push({
+      room_id: room.room_id,
+      room_name: room.room_name || room.room_id,
+      units: unitCount,
+      standard_guests: unitCount * baseMaxGuests,
+      extra_guests: assignedExtraForRoom,
+      ...(assignedExtraForRoom > 0 && mattressPolicy?.policy_note
+        ? { extra_mattress_note: mattressPolicy.policy_note }
+        : {}),
+      extra_guest_surcharge: subtotalExtraSurcharge,
+      subtotal_price: subtotalPrice,
+      subtotal_deposit: subtotalDeposit,
+    });
+  }
+
+  return {
+    standard_shortage_dates: stdEval.insufficientDates,
+    total_standard_capacity: mattressEval.continuousStandardCapacity,
+    total_max_capacity_with_extra_mattress: mattressEval.continuousMaxCapacity,
+    extra_guests_needed: extraGuestsNeeded,
+    total_rooms_in_plan: totalRoomsInPlan,
+    plan_items: planItems,
+    total_extra_guest_surcharge: totalExtraGuestSurcharge,
+    grand_total_price: grandTotalPrice,
+    grand_total_deposit: grandTotalDeposit,
+  };
+}
+
 export async function toolCheckAvailability({
   check_in,
   check_out,
@@ -516,18 +599,95 @@ export async function toolCheckAvailability({
       }
     }
 
-    const failedEval = wholeEval || stayEval;
-    const failedUnavailable = wholeEval
-      ? buildUnavailableRoomsReport(wholeEval.roomAvailabilities)
-      : unavailableRooms;
-    const exceedsMaxCapacity = guestCount > failedEval.effectiveContinuousCapacity;
+    const candidateRooms = isScopedQuery ? rooms : targetRooms;
+    const mattressEval = evaluateStayAvailability({
+      rooms: candidateRooms,
+      bookings,
+      checkIn: check_in,
+      checkOut: check_out,
+      guests: guestCount,
+      roomsNeeded,
+      allowExtraMattress: true,
+    });
+
+    if (
+      !Boolean(allow_extra_mattress) &&
+      mattressEval.isSufficientForFullStay &&
+      mattressEval.continuousMaxCapacity > mattressEval.continuousStandardCapacity
+    ) {
+      const availableRooms = buildAvailableRoomsReport({
+        roomAvailabilities: mattressEval.roomAvailabilities,
+        checkIn: check_in,
+        checkOut: check_out,
+        guestCount,
+        pricingRules,
+      });
+      const mattressUnavailable = buildUnavailableRoomsReport(mattressEval.roomAvailabilities);
+      const availableDoubleRooms = availableRooms.filter((r) =>
+        String(r.room_id || '').toUpperCase().startsWith('DOI-')
+      );
+      const soldOutDoubleRooms = mattressUnavailable.filter((r) =>
+        String(r.room_id || '').toUpperCase().startsWith('DOI-')
+      );
+      const proposal = buildExtraMattressProposal({
+        stdEval: wholeEval || stayEval,
+        mattressEval,
+        checkIn: check_in,
+        checkOut: check_out,
+        guestCount,
+        pricingRules,
+      });
+
+      console.log(
+        `[AI] check_availability(${check_in} -> ${check_out}, guests=${guestCount}, rooms_needed=${roomsNeeded}, room_id=${room_id || 'ALL'}) => EXTRA_MATTRESS_PROPOSAL std_cap=${proposal.total_standard_capacity}, max_cap=${proposal.total_max_capacity_with_extra_mattress}, extra=${proposal.extra_guests_needed}, grand_total=${proposal.grand_total_price}`
+      );
+
+      return {
+        check_in,
+        check_out,
+        guests: guestCount,
+        rooms_needed: roomsNeeded,
+        available_count: availableRooms.length,
+        insufficient_for_full_stay: false,
+        exceeds_standard_capacity: true,
+        requires_extra_mattress_proposal: true,
+        standard_shortage_dates: proposal.standard_shortage_dates,
+        ...(isScopedQuery
+          ? {
+              requested_room_query: room_id,
+              requested_room_unavailable: true,
+              requested_room_insufficient_dates: stayEval.insufficientDates,
+            }
+          : {}),
+        double_rooms_available: availableDoubleRooms.length > 0,
+        sold_out_double_rooms: soldOutDoubleRooms,
+        total_standard_capacity: proposal.total_standard_capacity,
+        total_available_capacity: proposal.total_max_capacity_with_extra_mattress,
+        can_combine_rooms: true,
+        extra_mattress_proposal: proposal,
+        per_night_summary: formatPerNightReport((wholeEval || stayEval).perNightSummary),
+        available_rooms: availableRooms,
+        unavailable_rooms: mattressUnavailable,
+        surcharge_policies: surchargePolicies,
+        message: `Đoàn ${guestCount} khách vượt sức chứa phòng tiêu chuẩn (tiêu chuẩn chỉ nhận tối đa ${proposal.total_standard_capacity} khách${proposal.standard_shortage_dates.length > 0 ? ` vào ngày ${proposal.standard_shortage_dates.join(', ')}` : ''}), NHƯNG homestay vẫn còn phòng có thể lót thêm nệm phụ 1m2 để nhận đủ ${guestCount} khách xuyên suốt cả kỳ. BẮT BUỘC: (1) Báo rõ theo giường tiêu chuẩn hiện chỉ đủ cho ${proposal.total_standard_capacity} khách (và báo hết phòng đôi nếu sold_out_double_rooms có phần tử), (2) Đề xuất phương án lót thêm nệm phụ theo đúng extra_mattress_proposal.plan_items kèm mức phụ thu thêm người (${proposal.total_extra_guest_surcharge.toLocaleString('vi-VN')}đ) và tổng chi phí cả đoàn (${proposal.grand_total_price.toLocaleString('vi-VN')}đ), rồi hỏi anh/chị có đồng ý phương án lót nệm này không.`,
+      };
+    }
+
+    const failedEval = mattressEval;
+    const failedUnavailable = buildUnavailableRoomsReport(failedEval.roomAvailabilities);
+    const exceedsMaxCapacity = guestCount > failedEval.continuousMaxCapacity;
+    const insufficientDates =
+      failedEval.insufficientDates.length > 0
+        ? failedEval.insufficientDates
+        : (wholeEval || stayEval).insufficientDates;
+
     console.log(
-      `[AI] check_availability(${check_in} -> ${check_out}, guests=${guestCount}, rooms_needed=${roomsNeeded}, room_id=${room_id || 'ALL'}${requestedRoomFallback ? ' [fallback ALL]' : ''}) => INSUFFICIENT_FULL_STAY insufficient_dates=${JSON.stringify(failedEval.insufficientDates)}, split_stay=${failedEval.hasSplitStayConflict}, continuous_units=${failedEval.continuousTotalUnits}, effective_capacity=${failedEval.effectiveContinuousCapacity}`
+      `[AI] check_availability(${check_in} -> ${check_out}, guests=${guestCount}, rooms_needed=${roomsNeeded}, room_id=${room_id || 'ALL'}${requestedRoomFallback ? ' [fallback ALL]' : ''}) => INSUFFICIENT_FULL_STAY insufficient_dates=${JSON.stringify(insufficientDates)}, split_stay=${failedEval.hasSplitStayConflict}, continuous_units=${failedEval.continuousTotalUnits}, max_capacity=${failedEval.continuousMaxCapacity}`
     );
 
     const dateDetail =
-      failedEval.insufficientDates.length > 0
-        ? `các đêm bị thiếu phòng: ${failedEval.insufficientDates.join(', ')}`
+      insufficientDates.length > 0
+        ? `các đêm bị thiếu phòng: ${insufficientDates.join(', ')}`
         : 'không đủ phòng trống liên tục xuyên suốt cả kỳ (kẹt chéo đêm giữa các phòng)';
 
     return {
@@ -539,13 +699,13 @@ export async function toolCheckAvailability({
       insufficient_for_full_stay: true,
       has_split_stay_conflict: failedEval.hasSplitStayConflict,
       exceeds_max_capacity: exceedsMaxCapacity,
-      insufficient_dates: failedEval.insufficientDates,
+      insufficient_dates: insufficientDates,
       per_night_summary: formatPerNightReport(failedEval.perNightSummary),
       available_rooms: [],
       ...(failedUnavailable.length > 0 ? { unavailable_rooms: failedUnavailable } : {}),
       surcharge_policies: surchargePolicies,
       message:
-        `Trong khoảng thời gian khách hỏi có ít nhất 1 ngày không đủ phòng theo sức chứa tiêu chuẩn (${dateDetail}). BẮT BUỘC báo ngay cho khách là homestay không có đủ phòng trong khoảng thời gian này, TUYỆT ĐỐI KHÔNG tự ý gộp thêm nệm phụ lót sàn và KHÔNG liệt kê các phòng còn trống lẻ tẻ.`,
+        `Trong khoảng thời gian khách hỏi có ít nhất 1 ngày không đủ phòng kể cả khi đã tính tối đa lót nệm phụ (${dateDetail}). BẮT BUỘC báo ngay cho khách là homestay không có đủ phòng trong khoảng thời gian này, TUYỆT ĐỐI KHÔNG đề xuất lót nệm và KHÔNG liệt kê các phòng còn trống lẻ tẻ.`,
     };
   }
 

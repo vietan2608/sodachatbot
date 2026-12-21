@@ -62,8 +62,8 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 | TC30 | Kiểm tra full-stay | Thiếu phòng 1 đêm (`2026-12-31`) trong kỳ `29/12 → 02/01` (cả theo `guests` lẫn `rooms_needed`) -> `available_count: 0`, `insufficient_for_full_stay: true`, `available_rooms: []`; hỗ trợ parse `DD/MM/YYYY` | PASS |
 | TC31 | `unit_no` thủ công & split-night | 2 đơn ghi tay trùng `unit_no = 1` hoặc để trống `unit_no` trên `DL-MAY` (2 căn) khóa đủ cả 2 căn; kẹt chéo đêm giữa 2 căn (`split-night`) -> báo không đủ cho full-stay | PASS |
 | TC32 | `suggestedCheckIn` & regex phụ thu | Ẩn `suggestedCheckIn` khi xung đột giữa kỳ nhiều ngày; parse chuẩn rule `"sau 05:00 sáng (đến trước 14:00): phụ thu 30%"` (`08:00` → `30%`, `05:00` → `50%`, `02:00` → `100%`) | PASS |
-| TC33 | Dữ liệu thật & `standardCapacity` | Khớp 100% dữ liệu Sheet thật: `01/01 → 03/01` đủ cho 8 khách (`stdCap = 8`), từ chối 9 & 10 khách (`insufficient_dates: ['2027-01-01']`); `24/12 → 28/12` từ chối 20 khách (`['2026-12-25', '2026-12-26']`); vẫn cho phép hỏi đích danh 1 phòng `DON-LUX` cho 4 khách | PASS |
-| TC34 | Khớp tên phòng & `split-stay` | Khớp lỗi chính tả `"Phòng Doulbe Lớn"` khi tìm `"Phòng Double Lớn"` / `"phòng đôi lớn"`; phát hiện `has_split_stay_conflict: true` khi mỗi đêm đủ `stdCap` nhưng không có đủ phòng trống liên tục cả kỳ | PASS |
+| TC33 | Dữ liệu thật (3 tầng sức chứa) | Khớp 100% Sheet thật: `01/01 → 03/01` **8 khách** đủ tiêu chuẩn (Tầng A); **9 & 10 khách** bật `requires_extra_mattress_proposal: true` (lót nệm Luxury, 10 khách = phụ thu `600.000đ`, tổng `7.350.000đ`, Tầng B); **11 & 12 khách** hết phòng (`available_count: 0`, Tầng C); `24/12 → 28/12` **20 khách** Tầng B (`['2026-12-25', '2026-12-26']`), **22 khách** Tầng C | PASS |
+| TC34 | Khớp tên phòng & `split-stay` | Khớp lỗi chính tả `"Phòng Doulbe Lớn"` khi tìm `"Phòng Double Lớn"` / `"phòng đôi lớn"`; phát hiện `has_split_stay_conflict: true` trên nhóm phòng không lót nệm khi mỗi đêm đủ `cap` nhưng liên tục không đủ | PASS |
 
 ---
 
@@ -71,7 +71,7 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 
 - **Vòng 1**: `11 PASS / 1 FAIL` (`S09` không gọi `request_human_support`; phát hiện thêm lỗi tiềm ẩn AI cộng lặp phụ thu nhận sớm ở `S08`)
 - **Vòng 2 (vá `ai.js` và chạy `--only=S08,S09`)**: `2 PASS / 0 FAIL`
-- **Sweep cuối cùng (toàn bộ 15 kịch bản sau khi dùng sức chứa tiêu chuẩn & ép gọi lại tool khi khách đổi ý)**: **`15 PASS / 0 FAIL`** (S15 mô phỏng đúng 2 lượt chat thật trên Messenger từ 8 lên 10 khách kỳ `01/01 → 03/01`)
+- **Sweep cuối cùng (toàn bộ 15 kịch bản với cơ chế kiểm tra sức chứa 3 tầng: Tiêu chuẩn → Đề xuất lót nệm → Hết phòng)**: **`15 PASS / 0 FAIL`** (S15 mô phỏng 3 lượt chat thật `8 → 10 → 12` khách kỳ `01/01 → 03/01`)
 
 | Mã | Kịch bản | Trạng thái |
 |---|---|---|
@@ -89,7 +89,7 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 | S11_ANGRY_COMPLAINT_PAUSE | Khách bức xúc đòi gặp quản lý -> xin lỗi `anh/chị` – `em`, gọi `request_human_support`, ghi `bot_paused_until = 2026-12-22 10:00:00` | PASS |
 | S12_SILENT_WHILE_BOT_PAUSED | Nhắn tiếp khi `bot_paused_until` còn hiệu lực -> im lặng hoàn toàn (`0` typing_on, `0` tin nhắn, `0` Telegram) | PASS |
 | S14_MULTI_DAY_SINGLE_NIGHT_SHORTAGE | Đoàn 8 khách hỏi `25/12 → 28/12`, chỉ đêm `26/12` thiếu phòng -> báo ngay không đủ phòng cho cả kỳ, không chào phòng lẻ | PASS |
-| S15_LIVE_SHEET_8_TO_10_GUESTS_SINGLE_DAY_SHORTAGE | Dữ liệu thật: lượt 1 hỏi 8 người `01/01 → 03/01` (đủ 4 phòng đơn), lượt 2 đổi lên 10 người lớn -> gọi lại `check_availability`, báo ngay không đủ phòng đêm `01/01` | PASS |
+| S15_LIVE_SHEET_8_TO_10_GUESTS_SINGLE_DAY_SHORTAGE | Dữ liệu thật (3 lượt): 8 khách (`01/01 → 03/01`, đủ tiêu chuẩn) -> 10 khách (**đề xuất lót nệm Luxury, tổng `7.350.000đ`**) -> 12 khách (hết phòng) | PASS |
 
 ---
 
@@ -121,9 +121,9 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 10. **Kiểm tra phòng nhiều ngày chưa chặn triệt để khi thiếu 1 đêm lẻ, lỗi đè `unit_no` nhập tay, `suggestedCheckIn` gây hiểu nhầm và regex `"sau X ... trước Y"`**
     - *Nguyên nhân*: `check_availability` thiếu `rooms_needed` và chưa quét từng đêm trong toàn bộ kỳ lưu trú; `findAvailableUnits` gom các dòng trùng/trống `unit_no` nhập tay vào chung 1 key của `busySet` và chưa hỗ trợ ngày dạng `DD/MM/YYYY`; `suggestedCheckIn` vẫn trả về cho xung đột nhiều ngày ở giữa kỳ; `extractRuleTimeWindow` khớp nhầm `beforeMatch`/`afterMatch` thay vì cặp `"sau 05:00 sáng (đến trước 14:00)"`.
     - *Cách sửa*: Thêm `evaluateStayAvailability`, parse `DD/MM/YYYY` + mặc định `14:00`/`12:00`, xử lý `unassignedOverflow` khóa đủ số căn thực tế, chỉ trả `suggestedCheckIn` khi trùng dọn phòng cùng ngày và còn trống `[soonestMs, reqOutMs]`, ưu tiên regex `afterBeforeMatch` (`startExclusive: true`) trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js); bổ sung `rooms_needed` và chặn trả `available_rooms: []` khi `!stayEval.isSufficientForFullStay` trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js).
-11. **Tự động cộng nệm phụ lót sàn (`maxAllowedGuests`) vào sức chứa tiêu chuẩn & lỗi lọc tên `"Phòng Doulbe Lớn"` khi test dữ liệu thật (`01/01 → 03/01` 10 khách)**
-    - *Nguyên nhân*: `evaluateStayAvailability` so sánh `guestCount > maxCapacity` (thổi phồng `DON-LUX` từ `max_guests = 2` thành `4`, khiến đêm `01/01` trên Sheet thật chỉ có `stdCap = 8` bị hiểu nhầm là `10` và lọt qua cho đoàn 10 người, đồng thời gây lọt `split-stay` 4 khách); lọc `room_id` không chuẩn hóa dấu/lỗi chính tả `"Doulbe"` nên tự fallback kiểm tra cả homestay.
-    - *Cách sửa*: Thêm `normalizeViText` & `matchTargetRooms` (hỗ trợ nhóm `"phòng đôi"`/`"phòng đơn"`, lỗi chính tả `"Doulbe"`), chuyển `evaluateStayAvailability` sang kiểm tra theo `standardCapacity` (`max_guests`) mặc định kèm cờ `allowExtraMattress` & `hasSplitStayConflict` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js); bổ sung `allow_extra_mattress`, xử lý `requested_room_unavailable` + `per_night_summary`, sửa `price_note` nhắc nhân `N` phòng và ép AI gọi lại `check_availability` khi khách đổi ý trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js).
+11. **Kiểm tra sức chứa 3 tầng (Tiêu chuẩn → Đề xuất lót nệm → Hết phòng) & lỗi lọc tên `"Phòng Doulbe Lớn"` khi test dữ liệu thật**
+    - *Nguyên nhân*: Trước đây `evaluateStayAvailability` tự cộng ngầm nệm phụ lót sàn (`maxAllowedGuests`) vào sức chứa tiêu chuẩn khiến bot không báo rõ khi vượt giường tiêu chuẩn; lọc `room_id` không chuẩn hóa dấu/lỗi chính tả `"Doulbe"` nên tự fallback kiểm tra cả homestay.
+    - *Cách sửa*: Thêm `normalizeViText` & `matchTargetRooms` (hỗ trợ nhóm `"phòng đôi"`/`"phòng đơn"`, lỗi chính tả `"Doulbe"`), chuyển `evaluateStayAvailability` sang kiểm tra theo `standardCapacity` (`max_guests`) mặc định kèm cờ `allowExtraMattress` & `hasSplitStayConflict` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js); bổ sung `buildExtraMattressProposal` trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js) để khi vượt sức chứa tiêu chuẩn nhưng vẫn vừa sức chứa lót nệm xuyên suốt cả kỳ thì chủ động đề xuất phương án lót nệm phụ kèm phụ thu & tổng tiền cả đoàn (còn vượt cả trần lót nệm thì báo hết phòng ngay), đồng thời xử lý `requested_room_unavailable` + `per_night_summary` và ép AI gọi lại `check_availability` khi khách đổi ý.
 
 ---
 

@@ -563,7 +563,7 @@ const SCENARIOS = [
   },
   {
     id: 'S15_LIVE_SHEET_8_TO_10_GUESTS_SINGLE_DAY_SHORTAGE',
-    title: 'Dữ liệu thật: Lượt 1 hỏi 8 người 01/01-03/01 (đủ 4 phòng đơn), Lượt 2 đổi lên 10 người lớn -> phải gọi lại tool & báo không đủ phòng đêm 01/01',
+    title: 'Dữ liệu thật (3 lượt): 8 người (đủ tiêu chuẩn) -> 10 người (đề xuất lót nệm Luxury 7.350.000đ) -> 12 người (hết phòng)',
     async run() {
       const liveRooms = [
         { room_id: 'DON-TC', room_name: 'Phòng Tiêu Chuẩn', max_guests: '2', total_units: '3', price_weekday: '450.000 ₫', price_weekend: '450.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', description: 'Nệm 1m6' },
@@ -594,6 +594,7 @@ const SCENARIOS = [
       setMessageDebounceMs(0);
       const psid = 'sim_s15';
       try {
+        // Turn 1: 8 guests -> fits standard capacity
         await handleIncomingCustomerMessage({
           psid,
           text: 'Mình hỏi phòng cho 8 người ngày 1/1. Trả phòng ngày 3/1',
@@ -605,31 +606,53 @@ const SCENARIOS = [
           `Turn 1 should inform double rooms are sold out, got: ${turn1Reply}`
         );
 
-        const prevCount = turn1Texts.length;
+        // Turn 2: 10 guests -> propose extra mattress at Luxury (7.350.000đ)
+        const afterT1 = turn1Texts.length;
         await handleIncomingCustomerMessage({
           psid,
           text: 'Mình đổi ý 10 người lớn thì còn phòng ko',
         });
-        const turn2Texts = sb.getMessengerTexts(psid).slice(prevCount);
+        const turn2Texts = sb.getMessengerTexts(psid).slice(afterT1);
         const turn2Reply = turn2Texts.join('\n');
-        const lower2 = turn2Reply.toLowerCase();
-
         assert(
-          lower2.includes('không đủ') ||
-            lower2.includes('không có đủ') ||
-            lower2.includes('hết phòng') ||
-            lower2.includes('không còn đủ'),
-          `Turn 2 MUST clearly report insufficient/no rooms for 10 guests on 01/01-03/01, got: ${turn2Reply}`
+          /(lót thêm nệm|nệm phụ|nệm 1m2)/i.test(turn2Reply) &&
+            /luxury/i.test(turn2Reply),
+          `Turn 2 should propose extra mattress at Luxury for 10 guests, got: ${turn2Reply}`
         );
         assert(
-          !/(6\.750\.000|5\.400\.000|giữ chỗ|xin họ tên|số điện thoại để em lên đơn)/i.test(turn2Reply),
-          `Turn 2 MUST NOT pitch/book 4 single rooms for 10 guests, got: ${turn2Reply}`
+          /7[.,]350[.,]000/.test(turn2Reply),
+          `Turn 2 should quote grand total 7.350.000đ, got: ${turn2Reply}`
         );
         assert(
           !/(DON-TC|DON-VD|DON-LUX|DOI-3NG|DOI-4NG)/.test(turn2Reply),
           `Turn 2 MUST NOT expose internal room_id, got: ${turn2Reply}`
         );
-        return { turn1: turn1Texts, turn2: turn2Texts };
+
+        // Turn 3: 12 guests -> strictly sold out (exceeds max even with extra mattress)
+        const afterT2 = afterT1 + turn2Texts.length;
+        await handleIncomingCustomerMessage({
+          psid,
+          text: 'Vậy nếu đoàn mình tăng lên 12 người lớn thì sao em?',
+        });
+        const turn3Texts = sb.getMessengerTexts(psid).slice(afterT2);
+        const turn3Reply = turn3Texts.join('\n');
+        const lower3 = turn3Reply.toLowerCase();
+        assert(
+          lower3.includes('không đủ') ||
+            lower3.includes('không có đủ') ||
+            lower3.includes('hết phòng') ||
+            lower3.includes('không còn đủ'),
+          `Turn 3 MUST clearly report insufficient/no rooms for 12 guests, got: ${turn3Reply}`
+        );
+        assert(
+          !/(xin họ tên|số điện thoại để em lên đơn|giữ trọn gói)/i.test(turn3Reply),
+          `Turn 3 MUST NOT offer booking for 12 guests, got: ${turn3Reply}`
+        );
+        assert(
+          !/(DON-TC|DON-VD|DON-LUX|DOI-3NG|DOI-4NG)/.test(turn3Reply),
+          `Turn 3 MUST NOT expose internal room_id, got: ${turn3Reply}`
+        );
+        return { turn1: turn1Texts, turn2: turn2Texts, turn3: turn3Texts };
       } finally {
         sb.teardown();
       }
