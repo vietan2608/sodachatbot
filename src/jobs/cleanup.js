@@ -2,6 +2,7 @@ import { getBookings, getCustomers, updateBookingStatus } from '../services/shee
 import { sendText } from '../services/messenger.js';
 import { sendTelegramMessage } from '../services/telegram.js';
 import { parseVnDateTime } from '../utils/availability.js';
+import { nowMs } from '../utils/clock.js';
 import { pendingReceiptBookings } from '../services/ai.js';
 
 const CLEANUP_INTERVAL_MS = 2 * 60 * 1000;
@@ -12,7 +13,8 @@ let isCleanupRunning = false;
 function isAwaitingReceiptReview(booking) {
   const bookingId = String(booking.booking_id || '').trim();
   if (pendingReceiptBookings.has(bookingId)) return true;
-  if (String(booking.notes || '').includes('[CHO_DUYET_BIEN_LAI]')) return true;
+  const noteText = `${booking.note || ''} ${booking.notes || ''}`;
+  if (noteText.includes('[CHO_DUYET_BIEN_LAI]')) return true;
   if (String(booking.receipt_status || '').trim().toUpperCase() === 'PENDING_REVIEW') {
     return true;
   }
@@ -39,7 +41,7 @@ export async function runHoldCleanupOnce() {
   isCleanupRunning = true;
 
   try {
-    const nowMs = Date.now();
+    const currentNowMs = nowMs();
     const [bookings, customers] = await Promise.all([
       getBookings(),
       getCustomers().catch(() => []),
@@ -55,7 +57,7 @@ export async function runHoldCleanupOnce() {
       if (isAwaitingReceiptReview(b)) return false;
 
       try {
-        return nowMs >= parseVnDateTime(b.hold_expires_at);
+        return currentNowMs >= parseVnDateTime(b.hold_expires_at);
       } catch {
         return false;
       }
@@ -73,13 +75,14 @@ export async function runHoldCleanupOnce() {
     let cleanedCount = 0;
 
     for (const booking of expiredHolds) {
-      const existingNote = String(booking.notes || '').trim();
+      const existingNote = String(booking.note || booking.notes || '').trim();
       const autoNote = existingNote
         ? `${existingNote} [AUTO_CANCEL_EXPIRED_HOLD]`
         : '[AUTO_CANCEL_EXPIRED_HOLD]';
 
       await updateBookingStatus(booking.booking_id, {
         status: 'CANCELLED',
+        note: autoNote,
         notes: autoNote,
       });
 
@@ -95,7 +98,7 @@ export async function runHoldCleanupOnce() {
 
       const psid = String(booking.psid || '').trim();
       const customer = customerByPsid.get(psid);
-      if (psid && isWithin24HourWindow(booking, customer, nowMs)) {
+      if (psid && isWithin24HourWindow(booking, customer, currentNowMs)) {
         await sendText(
           psid,
           `Dạ mã đơn giữ chỗ ${booking.booking_id} của mình đã quá hạn 20 phút nên hệ thống tự động nhả phòng rồi ạ. Nếu mình vẫn muốn đặt phòng, bạn nhắn lại giúp em để em kiểm tra và giữ lại cho mình nhé!`

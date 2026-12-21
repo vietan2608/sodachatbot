@@ -5,7 +5,21 @@ import {
   calculateStayPrice,
   findAvailableUnits,
   parseVnDateTime,
+  validateCustomerInfo,
+  getRoomGuestLimits,
+  resolveRoomBufferHrs,
 } from '../utils/availability.js';
+import { nowMs, formatVnDateTime } from '../utils/clock.js';
+
+let sheetsAdapter = null;
+
+export function setSheetsAdapter(adapter) {
+  sheetsAdapter = adapter || null;
+}
+
+export function resetSheetsAdapter() {
+  sheetsAdapter = null;
+}
 
 export const SHEET_TABS = Object.freeze({
   ROOMS: 'ROOMS',
@@ -126,6 +140,11 @@ function columnIndexToLetter(colIndex) {
 }
 
 export async function readTab(tabName) {
+  if (sheetsAdapter) {
+    const values = await sheetsAdapter.getValues(tabName);
+    return rowsToObjects(values || []);
+  }
+
   const sheets = await getSheetsClient();
   const spreadsheetId = getSpreadsheetId();
   const res = await sheets.spreadsheets.values.get({
@@ -136,27 +155,40 @@ export async function readTab(tabName) {
 }
 
 export async function appendTabRow(tabName, rowObject) {
-  const sheets = await getSheetsClient();
-  const spreadsheetId = getSpreadsheetId();
   const { headers } = await readTab(tabName);
 
   if (headers.length === 0) {
     throw new Error(`Tab "${tabName}" has no header row`);
   }
 
-  const values = [objectToRow(headers, rowObject)];
+  const rowValues = objectToRow(headers, rowObject);
+
+  if (sheetsAdapter) {
+    await sheetsAdapter.appendRow(tabName, rowValues);
+    return rowObject;
+  }
+
+  const sheets = await getSheetsClient();
+  const spreadsheetId = getSpreadsheetId();
   await sheets.spreadsheets.values.append({
     spreadsheetId,
     range: `${tabName}!A1`,
     valueInputOption: 'USER_ENTERED',
     insertDataOption: 'INSERT_ROWS',
-    requestBody: { values },
+    requestBody: { values: [rowValues] },
   });
 
   return rowObject;
 }
 
 export async function updateTabRowByIndex(tabName, rowIndex, headers, updatedObject) {
+  const rowValues = objectToRow(headers, updatedObject);
+
+  if (sheetsAdapter) {
+    await sheetsAdapter.updateRow(tabName, rowIndex, rowValues);
+    return updatedObject;
+  }
+
   const sheets = await getSheetsClient();
   const spreadsheetId = getSpreadsheetId();
   const endCol = columnIndexToLetter(Math.max(0, headers.length - 1));
@@ -167,7 +199,7 @@ export async function updateTabRowByIndex(tabName, rowIndex, headers, updatedObj
     range,
     valueInputOption: 'USER_ENTERED',
     requestBody: {
-      values: [objectToRow(headers, updatedObject)],
+      values: [rowValues],
     },
   });
 
@@ -202,22 +234,8 @@ export async function getTransactions() {
 export async function appendTransaction(txRecord) {
   return appendTabRow(SHEET_TABS.TRANSACTIONS, {
     ...txRecord,
-    created_at: txRecord.created_at || formatVnDateTime(Date.now()),
+    created_at: txRecord.created_at || formatVnDateTime(nowMs()),
   });
-}
-
-/**
- * Format an epoch ms timestamp into YYYY-MM-DD HH:mm:ss in Asia/Ho_Chi_Minh.
- */
-function formatVnDateTime(epochMs) {
-  const vnDate = new Date(epochMs + 7 * 60 * 60 * 1000);
-  const yyyy = vnDate.getUTCFullYear();
-  const mm = String(vnDate.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(vnDate.getUTCDate()).padStart(2, '0');
-  const hh = String(vnDate.getUTCHours()).padStart(2, '0');
-  const min = String(vnDate.getUTCMinutes()).padStart(2, '0');
-  const ss = String(vnDate.getUTCSeconds()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${min}:${ss}`;
 }
 
 /**
@@ -235,9 +253,55 @@ export async function createBookingWithLock({
   guestsCount = 1,
   status = 'HOLD',
   holdMinutes = Number(process.env.HOLD_EXPIRES_MINUTES || 20),
-  cleaningBufferHrs = Number(process.env.CLEANING_BUFFER_HRS || 2),
+  cleaningBufferHrs,
   notes = '',
 }) {
+  const normalizedStatus = String(status).trim().toUpperCase();
+
+  // Validate date/time range & prevent past bookings
+  let reqInMs;
+  let reqOutMs;
+  try {
+    reqInMs = parseVnDateTime(checkIn);
+    reqOutMs = parseVnDateTime(checkOut);
+  } catch (err) {
+    return {
+      success: false,
+      reason: 'INVALID_DATE',
+      message: `Ngày giờ không hợp lệ: ${err.message}`,
+    };
+  }
+
+  if (reqOutMs <= reqInMs) {
+    return {
+      success: false,
+      reason: 'INVALID_DATE_RANGE',
+      message: 'Thời gian trả phòng phải sau thời gian nhận phòng.',
+    };
+  }
+
+  const currentNowMs = nowMs();
+  if (reqInMs < currentNowMs) {
+    return {
+      success: false,
+      reason: 'PAST_DATE',
+      message: 'Không thể đặt phòng cho ngày/giờ trong quá khứ.',
+    };
+  }
+
+  if (normalizedStatus === 'HOLD') {
+    const infoCheck = validateCustomerInfo({ customerName: guestName, phone: guestPhone });
+    if (!infoCheck.valid) {
+      return {
+        success: false,
+        reason: 'INVALID_CUSTOMER_INFO',
+        message: infoCheck.error,
+      };
+    }
+    guestName = infoCheck.normalizedName;
+    guestPhone = infoCheck.normalizedPhone;
+  }
+
   return withRoomLock(roomId, async () => {
     const [rooms, bookings, pricingRules] = await Promise.all([
       getRooms(),
@@ -247,46 +311,66 @@ export async function createBookingWithLock({
 
     const room = rooms.find((r) => String(r.room_id).trim() === String(roomId).trim());
     if (!room) {
-      throw new Error(`Room not found: ${roomId}`);
+      return {
+        success: false,
+        reason: 'ROOM_NOT_FOUND',
+        message: `Không tìm thấy hạng phòng: ${roomId}`,
+      };
     }
 
-    const nowMs = Date.now();
-    const { available, availableUnits } = findAvailableUnits({
+    const guestCount = Number(guestsCount) > 0 ? Number(guestsCount) : 1;
+    const { maxAllowedGuests } = getRoomGuestLimits(room);
+    if (guestCount > maxAllowedGuests) {
+      return {
+        success: false,
+        reason: 'EXCEEDS_ROOM_CAPACITY',
+        message: `Phòng ${room.room_name || roomId} chỉ nhận tối đa ${maxAllowedGuests} khách (yêu cầu ${guestCount} khách).`,
+      };
+    }
+
+    const lockNowMs = nowMs();
+    const effectiveBuffer = resolveRoomBufferHrs(room, cleaningBufferHrs);
+    const availability = findAvailableUnits({
       room,
       bookings,
       checkIn,
       checkOut,
-      cleaningBufferHrs,
-      now: nowMs,
+      cleaningBufferHrs: effectiveBuffer,
+      now: lockNowMs,
     });
 
-    if (!available || availableUnits.length === 0) {
+    if (!availability.available || availability.availableUnits.length === 0) {
       return {
         success: false,
         reason: 'NO_AVAILABLE_UNIT',
-        message: `Phòng ${room.room_name || roomId} đã hết trống trong khung giờ này.`,
+        ...(availability.suggestedCheckIn ? { suggestedCheckIn: availability.suggestedCheckIn } : {}),
+        message: availability.suggestedCheckIn
+          ? `Phòng ${room.room_name || roomId} đang bận/dọn phòng trong khung giờ này. Giờ nhận phòng trống sớm nhất là ${availability.suggestedCheckIn}.`
+          : `Phòng ${room.room_name || roomId} đã hết trống trong khung giờ này.`,
       };
     }
 
-    const assignedUnitNo = availableUnits[0];
+    const assignedUnitNo = availability.availableUnits[0];
+    // Backend LUÔN tự tính lại tổng tiền & tiền cọc từ bảng giá Sheets (chống giả mạo giá từ AI/client)
     const pricing = calculateStayPrice({
       room,
       checkIn,
       checkOut,
+      guests: guestCount,
       pricingRules,
+      enforceGuestLimit: true,
     });
 
     const bookingId =
       customBookingId ||
-      `BK-${Date.now().toString(36).toUpperCase()}-${Math.random()
+      `BK-${lockNowMs.toString(36).toUpperCase()}-${Math.random()
         .toString(36)
         .slice(2, 6)
         .toUpperCase()}`;
 
-    const normalizedStatus = String(status).trim().toUpperCase();
     const holdExpiresAt =
       normalizedStatus === 'HOLD'
-        ? formatVnDateTime(nowMs + holdMinutes * 60 * 1000)
+        ? formatVnDateTime(lockNowMs + holdMinutes * 60 * 1000)
         : '';
 
     const bookingRecord = {
@@ -298,20 +382,20 @@ export async function createBookingWithLock({
       guest_name: guestName,
       phone: guestPhone,
       guest_phone: guestPhone,
-      guests: guestsCount,
-      guests_count: guestsCount,
-      check_in: formatVnDateTime(parseVnDateTime(checkIn)),
-      check_out: formatVnDateTime(parseVnDateTime(checkOut)),
+      guests: guestCount,
+      guests_count: guestCount,
+      check_in: formatVnDateTime(reqInMs),
+      check_out: formatVnDateTime(reqOutMs),
       nights: pricing.nights,
       total_amount: pricing.totalPrice,
       total_price: pricing.totalPrice,
-      deposit_amount: Math.round(pricing.totalPrice * 0.5),
+      deposit_amount: pricing.depositAmount,
       status: normalizedStatus,
       hold_expires_at: holdExpiresAt,
       note: notes,
       notes,
-      created_at: formatVnDateTime(nowMs),
-      updated_at: formatVnDateTime(nowMs),
+      created_at: formatVnDateTime(lockNowMs),
+      updated_at: formatVnDateTime(lockNowMs),
     };
 
     await appendTabRow(SHEET_TABS.BOOKINGS, bookingRecord);
@@ -337,7 +421,7 @@ export async function updateBookingStatus(bookingId, updates = {}) {
   const merged = {
     ...target,
     ...updates,
-    updated_at: formatVnDateTime(Date.now()),
+    updated_at: formatVnDateTime(nowMs()),
   };
   delete merged._rowIndex;
 
@@ -357,7 +441,7 @@ export async function getCustomerByPsid(psid) {
  * Pause bot replies for a customer for N minutes (writes bot_paused_until to CUSTOMERS).
  */
 export async function setCustomerBotPaused(psid, pausedMinutes = 60, extraFields = {}) {
-  const pausedUntilStr = formatVnDateTime(Date.now() + pausedMinutes * 60 * 1000);
+  const pausedUntilStr = formatVnDateTime(nowMs() + pausedMinutes * 60 * 1000);
   return upsertCustomer({
     psid: String(psid),
     bot_paused_until: pausedUntilStr,
@@ -385,12 +469,20 @@ export async function upsertCustomer(customer) {
 
   const { headers, rows } = await readTab(SHEET_TABS.CUSTOMERS);
   const existing = rows.find((r) => String(r.psid).trim() === String(customer.psid).trim());
-  const nowStr = formatVnDateTime(Date.now());
+  const nowStr = formatVnDateTime(nowMs());
+  const normalized = { ...customer };
+  if (normalized.name && !normalized.full_name) {
+    normalized.full_name = normalized.name;
+  }
+  if (normalized.full_name && !normalized.name) {
+    normalized.name = normalized.full_name;
+  }
 
   if (existing) {
     const merged = {
       ...existing,
-      ...customer,
+      ...normalized,
+      last_message_at: normalized.last_message_at || existing.last_message_at || nowStr,
       updated_at: nowStr,
     };
     delete merged._rowIndex;
@@ -399,7 +491,8 @@ export async function upsertCustomer(customer) {
   }
 
   const newCustomer = {
-    ...customer,
+    ...normalized,
+    last_message_at: normalized.last_message_at || nowStr,
     created_at: nowStr,
     updated_at: nowStr,
   };

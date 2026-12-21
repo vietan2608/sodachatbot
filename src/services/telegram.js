@@ -1,5 +1,15 @@
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 
+let telegramTransport = null;
+
+export function setTelegramTransport(fn) {
+  telegramTransport = typeof fn === 'function' ? fn : null;
+}
+
+export function resetTelegramTransport() {
+  telegramTransport = null;
+}
+
 function getBotToken() {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) {
@@ -9,6 +19,10 @@ function getBotToken() {
 }
 
 async function callTelegramApi(method, payload) {
+  if (telegramTransport) {
+    return telegramTransport({ method, payload });
+  }
+
   const token = getBotToken();
   const url = `${TELEGRAM_API_BASE}/bot${token}/${method}`;
 
@@ -91,6 +105,22 @@ export async function sendTelegramPhoto(
   }
 
   const { caption = '', parseMode = 'HTML', inlineKeyboard } = options;
+
+  if (telegramTransport) {
+    const payload = {
+      chat_id: chatId,
+      photo:
+        typeof photo === 'string'
+          ? photo
+          : { filename: photo.filename || 'receipt.jpg', mimeType: photo.mimeType || 'image/jpeg', bufferSize: photo.buffer?.length || 0 },
+      caption,
+      parse_mode: parseMode,
+    };
+    if (Array.isArray(inlineKeyboard) && inlineKeyboard.length > 0) {
+      payload.reply_markup = { inline_keyboard: inlineKeyboard };
+    }
+    return telegramTransport({ method: 'sendPhoto', payload });
+  }
 
   if (typeof photo === 'string') {
     const payload = {

@@ -1,6 +1,16 @@
 const GRAPH_API_VERSION = 'v27.0';
 const GRAPH_API_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
 
+let messengerTransport = null;
+
+export function setMessengerTransport(fn) {
+  messengerTransport = typeof fn === 'function' ? fn : null;
+}
+
+export function resetMessengerTransport() {
+  messengerTransport = null;
+}
+
 function getPageAccessToken() {
   const token = process.env.FB_PAGE_ACCESS_TOKEN;
   if (!token) {
@@ -23,6 +33,10 @@ export function truncateText(text, maxLen = 80) {
 }
 
 async function callSendApi(payload) {
+  if (messengerTransport) {
+    return messengerTransport({ type: 'api', payload });
+  }
+
   const token = getPageAccessToken();
   const url = `${GRAPH_API_BASE}/me/messages?access_token=${encodeURIComponent(token)}`;
 
@@ -156,6 +170,16 @@ export async function sendImageFromBuffer(
   filename = 'qr.png',
   mimeType = 'image/png'
 ) {
+  if (messengerTransport) {
+    return messengerTransport({
+      type: 'upload_image',
+      psid: String(psid),
+      bufferSize: buffer?.length || 0,
+      filename,
+      mimeType,
+    });
+  }
+
   const token = getPageAccessToken();
   const pageId = process.env.FB_PAGE_ID || 'me';
   const url = `${GRAPH_API_BASE}/${encodeURIComponent(pageId)}/message_attachments?access_token=${encodeURIComponent(token)}`;

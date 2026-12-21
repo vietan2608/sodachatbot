@@ -1,0 +1,874 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createHomestaySandbox,
+  DEFAULT_NOW_VN,
+  DEFAULT_ROOMS,
+  DEFAULT_PRICING_RULES,
+} from './helpers/sandbox.js';
+import {
+  parseVnDateTime,
+  findAvailableUnits,
+  calculateStayPrice,
+} from '../src/utils/availability.js';
+import {
+  toolCheckAvailability,
+  toolCreateBookingAndQr,
+} from '../src/services/ai.js';
+import { createBookingWithLock } from '../src/services/sheets.js';
+import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
+import { processSepayWebhook, processTelegramUpdate } from '../src/server.js';
+
+let activeSandbox = null;
+function useSandbox(options = {}) {
+  activeSandbox = createHomestaySandbox({ now: DEFAULT_NOW_VN, ...options });
+  return activeSandbox;
+}
+
+afterEach(() => {
+  if (activeSandbox) {
+    activeSandbox.teardown();
+    activeSandbox = null;
+  }
+});
+
+// ============================================================================
+// NHÓM 1: SỐ LƯỢNG KHÁCH (guests)
+// ============================================================================
+describe('Group 1: Guest capacity (guests)', () => {
+  it('TC01: guests <= max_guests returns available rooms', async () => {
+    useSandbox();
+    const res = await toolCheckAvailability({
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 2,
+    });
+    assert.equal(res.available_count, 5);
+    assert.ok(res.available_rooms.some((r) => r.room_id === 'DL-THONG'));
+    assert.ok(res.available_rooms.some((r) => r.room_id === 'DL-MAY'));
+  });
+
+  it('TC02: guests = 4 exceeds single 2-guest rooms, recommends DL-VILLA & multi-room options', async () => {
+    useSandbox();
+    const res = await toolCheckAvailability({
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 4,
+    });
+    assert.ok(res.available_count >= 1);
+    const villa = res.available_rooms.find((r) => r.room_id === 'DL-VILLA');
+    const thong = res.available_rooms.find((r) => r.room_id === 'DL-THONG');
+    assert.ok(villa, 'DL-VILLA should be in available_rooms');
+    assert.equal(villa.fits_single_room, true);
+    assert.equal(thong.fits_single_room, false);
+    assert.equal(res.can_combine_rooms, true);
+  });
+
+  it('TC03: applies EXTRA_GUEST surcharge for DON-LUX when guests = 4 (2 extra adults)', async () => {
+    useSandbox();
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DON-LUX');
+    const pricing = calculateStayPrice({
+      room,
+      checkIn: '2026-12-23 14:00', // Wed weekday 750k
+      checkOut: '2026-12-24 12:00',
+      guests: 4, // 2 extra adults * 200k = 400k
+      pricingRules: DEFAULT_PRICING_RULES,
+    });
+    assert.equal(pricing.nights, 1);
+    assert.equal(pricing.extraGuestSurcharge, 400000);
+    assert.equal(pricing.totalPrice, 750000 + 400000);
+  });
+
+  it('TC04: rejects create_booking_and_qr when guests exceeds absolute room limit (DL-THONG, guests=4)', async () => {
+    const sb = useSandbox();
+    const res = await toolCreateBookingAndQr({
+      psid: 'user_over_cap',
+      customer_name: 'Nguyen Van A',
+      phone: '0901234567',
+      room_id: 'DL-THONG',
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 4,
+    });
+    assert.equal(res.success, false);
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 0);
+  });
+
+  it('TC05: guests = 30 exceeds total homestay capacity -> available_count=0, empty available_rooms', async () => {
+    useSandbox();
+    const res = await toolCheckAvailability({
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 30,
+    });
+    assert.equal(res.available_count, 0);
+    assert.equal(res.exceeds_max_capacity, true);
+    assert.deepEqual(res.available_rooms, []);
+  });
+});
+
+// ============================================================================
+// NHÓM 2: THỜI GIAN ĐẶT PHÒNG & ĐẶC THÙ ĐÀ LẠT
+// ============================================================================
+describe('Group 2: Dates, buffers & Da Lat specific scenarios', () => {
+  it('TC06: rejects early check-in at 13:00 inside 2h cleaning buffer (suggests 14:00)', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    const bookings = [
+      {
+        booking_id: 'BK-OLD',
+        room_id: 'DL-THONG',
+        unit_no: '1',
+        check_in: '2026-12-24 14:00',
+        check_out: '2026-12-25 12:00',
+        status: 'CONFIRMED',
+      },
+    ];
+    const res = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-25 13:00',
+      checkOut: '2026-12-26 12:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(res.available, false);
+    assert.equal(res.suggestedCheckIn, '2026-12-25 14:00');
+  });
+
+  it('TC07: respects per-room cleaning_buffer_hrs = 3 for DL-VILLA', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-VILLA');
+    const bookings = [
+      {
+        booking_id: 'BK-VILLA',
+        room_id: 'DL-VILLA',
+        unit_no: '1',
+        check_in: '2026-12-24 14:00',
+        check_out: '2026-12-25 12:00',
+        status: 'CONFIRMED',
+      },
+    ];
+    const conflict = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-25 14:30',
+      checkOut: '2026-12-26 12:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(conflict.available, false);
+    assert.equal(conflict.suggestedCheckIn, '2026-12-25 15:00');
+
+    const ok = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-25 15:00',
+      checkOut: '2026-12-26 12:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(ok.available, true);
+  });
+
+  it('TC08: night-bus check-in at 05:00 when previous night is free adds EARLY_CHECKIN +50% surcharge', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    const pricing = calculateStayPrice({
+      room,
+      checkIn: '2026-12-23 05:00', // Wed weekday 500k + 50% = 750k
+      checkOut: '2026-12-24 12:00',
+      guests: 2,
+      pricingRules: DEFAULT_PRICING_RULES,
+    });
+    assert.equal(pricing.earlyCheckInSurcharge, 250000);
+    assert.equal(pricing.totalPrice, 750000);
+  });
+
+  it('TC09: night-bus check-in at 05:00 rejected when previous guest checks out at 12:00 same day', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    const bookings = [
+      {
+        booking_id: 'BK-PREV',
+        room_id: 'DL-THONG',
+        unit_no: '1',
+        check_in: '2026-12-22 14:00',
+        check_out: '2026-12-23 12:00',
+        status: 'CONFIRMED',
+      },
+    ];
+    const res = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-23 05:00',
+      checkOut: '2026-12-24 12:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(res.available, false);
+    assert.equal(res.suggestedCheckIn, '2026-12-23 14:00');
+  });
+
+  it('TC10: late check-out at 20:00 adds LATE_CHECKOUT +100% when free; rejected if next guest arrives at 14:00', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    const pricing = calculateStayPrice({
+      room,
+      checkIn: '2026-12-23 14:00', // Wed 500k
+      checkOut: '2026-12-24 20:00', // Late out 20:00 -> +100% of 500k = +500k
+      guests: 2,
+      pricingRules: DEFAULT_PRICING_RULES,
+    });
+    assert.equal(pricing.lateCheckOutSurcharge, 500000);
+    assert.equal(pricing.totalPrice, 1000000);
+
+    const bookings = [
+      {
+        booking_id: 'BK-NEXT',
+        room_id: 'DL-THONG',
+        unit_no: '1',
+        check_in: '2026-12-24 14:00',
+        check_out: '2026-12-25 12:00',
+        status: 'CONFIRMED',
+      },
+    ];
+    const conflict = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-23 14:00',
+      checkOut: '2026-12-24 20:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(conflict.available, false);
+  });
+
+  it('TC11: booking across New Year Eve (2026-12-30 -> 2027-01-02) splits weekday & +50% HOLIDAY nights', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    // 2026-12-30 (Wed): 500k
+    // 2026-12-31 (Thu, Holiday +50%): 500k * 1.5 = 750k
+    // 2027-01-01 (Fri, Weekend 650k + Holiday +50%): 650k * 1.5 = 975k
+    const pricing = calculateStayPrice({
+      room,
+      checkIn: '2026-12-30 14:00',
+      checkOut: '2027-01-02 12:00',
+      guests: 2,
+      pricingRules: DEFAULT_PRICING_RULES,
+    });
+    assert.equal(pricing.nights, 3);
+    assert.equal(pricing.breakdown[0].dayType, 'weekday');
+    assert.equal(pricing.breakdown[0].price, 500000);
+    assert.equal(pricing.breakdown[1].dayType, 'holiday');
+    assert.equal(pricing.breakdown[1].price, 750000);
+    assert.equal(pricing.breakdown[2].dayType, 'holiday');
+    assert.equal(pricing.breakdown[2].price, 975000);
+    assert.equal(pricing.totalPrice, 500000 + 750000 + 975000);
+  });
+
+  it('TC12: rejects invalid calendar dates (2027-02-29, 2026-04-31), past dates, and check_out <= check_in', async () => {
+    useSandbox();
+    assert.throws(() => parseVnDateTime('2027-02-29 14:00'));
+    assert.throws(() => parseVnDateTime('2026-04-31 12:00'));
+
+    const pastRes = await createBookingWithLock({
+      roomId: 'DL-THONG',
+      checkIn: '2026-12-20 14:00',
+      checkOut: '2026-12-21 12:00',
+      psid: 'u1',
+      guestName: 'Test User',
+      guestPhone: '0901234567',
+      guestsCount: 2,
+    });
+    assert.equal(pastRes.success, false);
+
+    const invertedRes = await createBookingWithLock({
+      roomId: 'DL-THONG',
+      checkIn: '2026-12-25 14:00',
+      checkOut: '2026-12-25 12:00',
+      psid: 'u1',
+      guestName: 'Test User',
+      guestPhone: '0901234567',
+      guestsCount: 2,
+    });
+    assert.equal(invertedRes.success, false);
+  });
+});
+
+// ============================================================================
+// NHÓM 3: SỐ LƯỢNG PHÒNG (total_units) & RACE CONDITION
+// ============================================================================
+describe('Group 3: Multi-unit inventory, statuses & concurrency mutex', () => {
+  it('TC13: DL-MAY (total_units=2) assigns unit_no=2 when unit 1 is CONFIRMED, rejects 3rd', async () => {
+    useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261224-01',
+          room_id: 'DL-MAY',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00',
+          check_out: '2026-12-26 12:00',
+          status: 'CONFIRMED',
+        },
+      ],
+    });
+    const b2 = await createBookingWithLock({
+      roomId: 'DL-MAY',
+      checkIn: '2026-12-24 14:00',
+      checkOut: '2026-12-26 12:00',
+      psid: 'u2',
+      guestName: 'Khach Hai',
+      guestPhone: '0902222222',
+      guestsCount: 2,
+    });
+    assert.equal(b2.success, true);
+    assert.equal(b2.booking.unit_no, '2');
+
+    const b3 = await createBookingWithLock({
+      roomId: 'DL-MAY',
+      checkIn: '2026-12-24 14:00',
+      checkOut: '2026-12-26 12:00',
+      psid: 'u3',
+      guestName: 'Khach Ba',
+      guestPhone: '0903333333',
+      guestsCount: 2,
+    });
+    assert.equal(b3.success, false);
+    assert.equal(b3.reason, 'NO_AVAILABLE_UNIT');
+  });
+
+  it('TC14: active HOLD (<20 min) locks the room unit', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    const bookings = [
+      {
+        booking_id: 'DL261222-H1',
+        room_id: 'DL-THONG',
+        unit_no: '1',
+        check_in: '2026-12-24 14:00',
+        check_out: '2026-12-25 12:00',
+        status: 'HOLD',
+        hold_expires_at: '2026-12-22 09:10:00', // still valid at 09:00
+      },
+    ];
+    const res = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-24 14:00',
+      checkOut: '2026-12-25 12:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(res.available, false);
+  });
+
+  it('TC15: expired HOLD (after +21 min) and CANCELLED bookings release the room', () => {
+    const sb = useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261222-H2',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00',
+          check_out: '2026-12-25 12:00',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 09:20:00',
+        },
+        {
+          booking_id: 'DL261222-C1',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00',
+          check_out: '2026-12-25 12:00',
+          status: 'CANCELLED',
+        },
+      ],
+    });
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    sb.advanceTime(21 * 60 * 1000); // 09:21:00
+    const res = findAvailableUnits({
+      room,
+      bookings: sb.getTabObjects('BOOKINGS'),
+      checkIn: '2026-12-24 14:00',
+      checkOut: '2026-12-25 12:00',
+    });
+    assert.equal(res.available, true);
+    assert.deepEqual(res.availableUnits, ['1']);
+  });
+
+  it('TC16: BLOCKED booking (Airbnb/OTA) hard-locks the room unit', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    const bookings = [
+      {
+        booking_id: 'OTA-001',
+        room_id: 'DL-THONG',
+        unit_no: '1',
+        check_in: '2026-12-28 14:00',
+        check_out: '2026-12-30 12:00',
+        status: 'BLOCKED',
+        hold_expires_at: '',
+      },
+    ];
+    const res = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-28 14:00',
+      checkOut: '2026-12-30 12:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(res.available, false);
+  });
+
+  it('TC17: multi-night booking detects middle-night gap conflict', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG');
+    const bookings = [
+      {
+        booking_id: 'BK-MID',
+        room_id: 'DL-THONG',
+        unit_no: '1',
+        check_in: '2026-12-25 14:00',
+        check_out: '2026-12-26 12:00',
+        status: 'CONFIRMED',
+      },
+    ];
+    const res = findAvailableUnits({
+      room,
+      bookings,
+      checkIn: '2026-12-24 14:00',
+      checkOut: '2026-12-28 12:00',
+      now: parseVnDateTime(DEFAULT_NOW_VN),
+    });
+    assert.equal(res.available, false);
+  });
+
+  it('TC18: Race condition — 5 simultaneous create_booking_and_qr for DL-THONG allow exactly 1 HOLD', async () => {
+    const sb = useSandbox({ latencyMs: 10 });
+    const requests = [1, 2, 3, 4, 5].map((i) =>
+      toolCreateBookingAndQr({
+        psid: `psid_race_${i}`,
+        customer_name: `Khach Test ${i}`,
+        phone: `090100000${i}`,
+        room_id: 'DL-THONG',
+        check_in: '2026-12-26 14:00',
+        check_out: '2026-12-27 12:00',
+        guests: 2,
+      })
+    );
+
+    const results = await Promise.all(requests);
+    const succeeded = results.filter((r) => r.success);
+    const failed = results.filter((r) => !r.success);
+
+    assert.equal(succeeded.length, 1);
+    assert.equal(failed.length, 4);
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 1);
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'HOLD');
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].unit_no, '1');
+  });
+});
+
+// ============================================================================
+// NHÓM 4: TÍNH GIÁ, VALIDATE & BẢO MẬT GIÁ BACKEND
+// ============================================================================
+describe('Group 4: Pricing, validation & backend price integrity', () => {
+  it('TC19: mixed weekday + weekend + HOLIDAY FIXED rule on DL-MAY (2026-12-24 -> 2026-12-27)', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-MAY');
+    // 2026-12-24 (Thu 600k + Noel FIXED 200k = 800k)
+    // 2026-12-25 (Fri weekend 750k)
+    // 2026-12-26 (Sat weekend 750k)
+    const pricing = calculateStayPrice({
+      room,
+      checkIn: '2026-12-24 14:00',
+      checkOut: '2026-12-27 12:00',
+      guests: 2,
+      pricingRules: DEFAULT_PRICING_RULES,
+    });
+    assert.equal(pricing.nights, 3);
+    assert.equal(pricing.breakdown[0].price, 800000);
+    assert.equal(pricing.breakdown[1].price, 750000);
+    assert.equal(pricing.breakdown[2].price, 750000);
+    assert.equal(pricing.totalPrice, 2300000);
+  });
+
+  it('TC20: backend ignores spoofed total_amount / deposit_amount passed by AI/client', async () => {
+    const sb = useSandbox();
+    const res = await toolCreateBookingAndQr({
+      psid: 'psid_spoof',
+      customer_name: 'Ke Xau',
+      phone: '0988777666',
+      room_id: 'DL-THONG',
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 2,
+      total_amount: 1000,
+      deposit_amount: 500,
+      price: 1000,
+    });
+    assert.equal(res.success, true);
+    assert.equal(res.total_price, 500000);
+    assert.equal(res.deposit_amount, 250000);
+    const saved = sb.getTabObjects('BOOKINGS')[0];
+    assert.equal(Number(saved.total_amount), 500000);
+    assert.equal(Number(saved.deposit_amount), 250000);
+  });
+
+  it('TC21: rejects invalid phone format or missing customer name', async () => {
+    const sb = useSandbox();
+    const badPhone1 = await toolCreateBookingAndQr({
+      psid: 'u_bad1',
+      customer_name: 'Tran Van B',
+      phone: '09012abc',
+      room_id: 'DL-THONG',
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 2,
+    });
+    assert.equal(badPhone1.success, false);
+
+    const badPhone2 = await toolCreateBookingAndQr({
+      psid: 'u_bad2',
+      customer_name: 'Tran Van B',
+      phone: '09123',
+      room_id: 'DL-THONG',
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 2,
+    });
+    assert.equal(badPhone2.success, false);
+
+    const badName = await toolCreateBookingAndQr({
+      psid: 'u_bad3',
+      customer_name: ' ',
+      phone: '0901234567',
+      room_id: 'DL-THONG',
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 2,
+    });
+    assert.equal(badName.success, false);
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 0);
+  });
+
+  it('TC22: upsertCustomer writes full_name and phone into CUSTOMERS columns', async () => {
+    const sb = useSandbox();
+    const res = await toolCreateBookingAndQr({
+      psid: 'psid_cust',
+      customer_name: 'Le Minh Chau',
+      phone: '0911222333',
+      room_id: 'DL-THONG',
+      check_in: '2026-12-23 14:00',
+      check_out: '2026-12-24 12:00',
+      guests: 2,
+    });
+    assert.equal(res.success, true);
+    const cust = sb.getTabObjects('CUSTOMERS').find((c) => c.psid === 'psid_cust');
+    assert.ok(cust);
+    assert.equal(cust.full_name, 'Le Minh Chau');
+    assert.equal(cust.phone, '0911222333');
+  });
+
+  it('TC23: runHoldCleanupOnce cancels expired HOLD but preserves [CHO_DUYET_BIEN_LAI]', async () => {
+    const sb = useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261222-EX',
+          created_at: '2026-12-22 08:30:00',
+          psid: 'psid_exp',
+          customer_name: 'Expired Guest',
+          phone: '0904444444',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-28 14:00:00',
+          check_out: '2026-12-29 12:00:00',
+          guests: '2',
+          total_amount: '500000',
+          deposit_amount: '250000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 08:50:00',
+          note: '',
+        },
+        {
+          booking_id: 'DL261222-RV',
+          created_at: '2026-12-22 08:30:00',
+          psid: 'psid_rev',
+          customer_name: 'Receipt Guest',
+          phone: '0905555555',
+          room_id: 'DL-MAY',
+          unit_no: '1',
+          check_in: '2026-12-28 14:00:00',
+          check_out: '2026-12-29 12:00:00',
+          guests: '2',
+          total_amount: '600000',
+          deposit_amount: '300000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 08:50:00',
+          note: '[CHO_DUYET_BIEN_LAI]',
+        },
+      ],
+    });
+
+    const res = await runHoldCleanupOnce();
+    assert.equal(res.cleaned, 1);
+    const rows = sb.getTabObjects('BOOKINGS');
+    assert.equal(rows.find((r) => r.booking_id === 'DL261222-EX').status, 'CANCELLED');
+    assert.equal(rows.find((r) => r.booking_id === 'DL261222-RV').status, 'HOLD');
+  });
+});
+
+// ============================================================================
+// NHÓM 5: THANH TOÁN, TELEGRAM CALLBACK & SEPAY WEBHOOK
+// ============================================================================
+describe('Group 5: SePay webhook & Telegram callbacks', () => {
+  it('TC24: SePay matching deposit confirms HOLD -> CONFIRMED and logs MATCHED in TRANSACTIONS', async () => {
+    const sb = useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261222-A1',
+          psid: 'psid_pay1',
+          customer_name: 'Pham Van C',
+          phone: '0907778889',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00:00',
+          check_out: '2026-12-25 12:00:00',
+          guests: '2',
+          total_amount: '500000',
+          deposit_amount: '250000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 09:20:00',
+          note: '',
+        },
+      ],
+    });
+
+    await processSepayWebhook({
+      id: 99001,
+      gateway: 'MBBank',
+      transactionDate: '2026-12-22 09:05:00',
+      accountNumber: '0927156102',
+      transferType: 'in',
+      transferAmount: 250000,
+      transferContent: 'CK coc DL261222-A1',
+    });
+
+    const booking = sb.getTabObjects('BOOKINGS')[0];
+    assert.equal(booking.status, 'CONFIRMED');
+    assert.equal(booking.hold_expires_at, '');
+    const tx = sb.getTabObjects('TRANSACTIONS')[0];
+    assert.equal(tx.transaction_id, '99001');
+    assert.equal(tx.matched_status, 'MATCHED');
+    assert.ok(sb.telegramLog.some((m) => String(m.payload?.text || '').includes('TỰ ĐỘNG KHỚP CỌC')));
+    assert.ok(sb.getMessengerTexts('psid_pay1').some((t) => t.includes('DL261222-A1')));
+  });
+
+  it('TC25: duplicate SePay transaction_id is ignored (no duplicate tx or message)', async () => {
+    const sb = useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261222-A2',
+          psid: 'psid_pay2',
+          customer_name: 'Pham Van D',
+          phone: '0907778890',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00:00',
+          check_out: '2026-12-25 12:00:00',
+          guests: '2',
+          total_amount: '500000',
+          deposit_amount: '250000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 09:20:00',
+          note: '',
+        },
+      ],
+    });
+
+    const payload = {
+      id: 99002,
+      gateway: 'MBBank',
+      transferType: 'in',
+      transferAmount: 250000,
+      transferContent: 'DL261222-A2',
+    };
+    await processSepayWebhook(payload);
+    await processSepayWebhook(payload);
+
+    assert.equal(sb.getTabObjects('TRANSACTIONS').length, 1);
+    assert.equal(sb.getMessengerTexts('psid_pay2').length, 1);
+  });
+
+  it('TC26: underpaid SePay transfer keeps HOLD, logs UNDERPAID, alerts Telegram', async () => {
+    const sb = useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261222-U1',
+          psid: 'psid_under',
+          customer_name: 'Vo Thi E',
+          phone: '0906667778',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00:00',
+          check_out: '2026-12-25 12:00:00',
+          guests: '2',
+          total_amount: '500000',
+          deposit_amount: '250000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 09:20:00',
+          note: '',
+        },
+      ],
+    });
+
+    await processSepayWebhook({
+      id: 99003,
+      gateway: 'MBBank',
+      transferType: 'in',
+      transferAmount: 150000,
+      transferContent: 'DL261222-U1',
+    });
+
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'HOLD');
+    assert.equal(sb.getTabObjects('TRANSACTIONS')[0].matched_status, 'UNDERPAID');
+    assert.ok(sb.telegramLog.some((m) => String(m.payload?.text || '').includes('THIẾU TIỀN')));
+  });
+
+  it('TC27: late SePay transfer after HOLD expired & unit rebooked does NOT overwrite new booking; sends urgent Telegram alert', async () => {
+    const sb = useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261222-L1',
+          psid: 'psid_late',
+          customer_name: 'Khach Tre',
+          phone: '0901119999',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00:00',
+          check_out: '2026-12-25 12:00:00',
+          guests: '2',
+          total_amount: '500000',
+          deposit_amount: '250000',
+          status: 'CANCELLED',
+          hold_expires_at: '',
+          note: '[AUTO_CANCEL_EXPIRED_HOLD]',
+        },
+        {
+          booking_id: 'DL261222-N1',
+          psid: 'psid_new',
+          customer_name: 'Khach Moi',
+          phone: '0902228888',
+          room_id: 'DL-THONG',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00:00',
+          check_out: '2026-12-25 12:00:00',
+          guests: '2',
+          total_amount: '500000',
+          deposit_amount: '250000',
+          status: 'CONFIRMED',
+          hold_expires_at: '',
+          note: '',
+        },
+      ],
+    });
+
+    await processSepayWebhook({
+      id: 99004,
+      gateway: 'MBBank',
+      transferType: 'in',
+      transferAmount: 250000,
+      transferContent: 'DL261222-L1',
+    });
+
+    const rows = sb.getTabObjects('BOOKINGS');
+    assert.equal(rows.find((r) => r.booking_id === 'DL261222-L1').status, 'CANCELLED');
+    assert.equal(rows.find((r) => r.booking_id === 'DL261222-N1').status, 'CONFIRMED');
+    assert.equal(sb.getTabObjects('TRANSACTIONS')[0].matched_status, 'LATE_CONFLICT');
+    assert.ok(
+      sb.telegramLog.some((m) => {
+        const t = String(m.payload?.text || '').toUpperCase();
+        return t.includes('TRỄ') || t.includes('ĐÃ HỦY') || t.includes('HOÀN TIỀN');
+      })
+    );
+  });
+
+  it('TC28: Telegram confirm/cancel callbacks are idempotent and /pause /resume /today work on mock sheets', async () => {
+    const sb = useSandbox({
+      bookings: [
+        {
+          booking_id: 'DL261222-T1',
+          psid: 'psid_tg',
+          customer_name: 'Hoang Anh',
+          phone: '0909990001',
+          room_id: 'DL-MAY',
+          unit_no: '1',
+          check_in: '2026-12-22 14:00:00',
+          check_out: '2026-12-23 12:00:00',
+          guests: '2',
+          total_amount: '600000',
+          deposit_amount: '300000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 09:20:00',
+          note: '',
+        },
+      ],
+    });
+
+    // Double confirm click -> only 1 Messenger message sent
+    await processTelegramUpdate({
+      callback_query: {
+        id: 'cq_1',
+        data: 'confirm:DL261222-T1',
+        from: { id: 1, first_name: 'An' },
+        message: { chat: { id: -5307366345 }, message_id: 10, text: 'Don moi' },
+      },
+    });
+    await processTelegramUpdate({
+      callback_query: {
+        id: 'cq_2',
+        data: 'confirm:DL261222-T1',
+        from: { id: 2, first_name: 'Binh' },
+        message: { chat: { id: -5307366345 }, message_id: 10, text: 'Don moi' },
+      },
+    });
+
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'CONFIRMED');
+    assert.equal(sb.getMessengerTexts('psid_tg').length, 1);
+
+    // /pause -> /resume -> /today
+    await processTelegramUpdate({
+      message: { chat: { id: -5307366345 }, text: '/pause psid_tg' },
+    });
+    assert.ok(sb.getTabObjects('CUSTOMERS').find((c) => c.psid === 'psid_tg').bot_paused_until);
+
+    await processTelegramUpdate({
+      message: { chat: { id: -5307366345 }, text: '/resume psid_tg' },
+    });
+    assert.equal(sb.getTabObjects('CUSTOMERS').find((c) => c.psid === 'psid_tg').bot_paused_until, '');
+
+    await processTelegramUpdate({
+      message: { chat: { id: -5307366345 }, text: '/today' },
+    });
+    assert.ok(sb.telegramLog.some((m) => String(m.payload?.text || '').includes('DL261222-T1')));
+  });
+
+  it('TC29: EARLY_CHECKIN / LATE_CHECKOUT parse PERCENT values with "%" and time windows from note column', () => {
+    const room = DEFAULT_ROOMS.find((r) => r.room_id === 'DL-THONG'); // weekday 500k
+    const rulesFromSheet = [
+      {
+        rule_type: 'EARLY_CHECKIN',
+        start_date: '',
+        end_date: '',
+        room_id: 'ALL',
+        surcharge_type: 'PERCENT',
+        value: '50%',
+        note: 'Từ 05:00 - 09:00 phụ thu 50% giá đêm đầu',
+      },
+      {
+        rule_type: 'LATE_CHECKOUT',
+        start_date: '',
+        end_date: '',
+        room_id: 'ALL',
+        surcharge_type: 'PERCENT',
+        value: '50%',
+        note: 'Từ 12h đến 18h phụ thu 50% giá đêm cuối',
+      },
+    ];
+    const pricing = calculateStayPrice({
+      room,
+      checkIn: '2026-12-23 06:00',
+      checkOut: '2026-12-24 15:00',
+      guests: 2,
+      pricingRules: rulesFromSheet,
+    });
+    assert.equal(pricing.earlyCheckInSurcharge, 250000);
+    assert.equal(pricing.lateCheckOutSurcharge, 250000);
+    assert.equal(pricing.totalPrice, 1000000);
+  });
+});

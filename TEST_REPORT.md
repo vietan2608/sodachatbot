@@ -1,0 +1,123 @@
+# Báo cáo Tự động Kiểm thử & Tự sửa lỗi (Self-Healing Test Suite)
+
+- **Dự án**: Soda House — Chatbot Facebook Messenger Homestay Đà Lạt
+- **Mốc thời gian giả lập (Mock Clock)**: `2026-12-22 09:00:00` (`Asia/Ho_Chi_Minh`, UTC+7)
+- **Kết quả xác nhận cuối cùng**:
+  - **Tầng 1 (`npm run test:engine`)**: **29 / 29 PASS** (5 nhóm)
+  - **Unit test cũ (`npm run test:logic`)**: **9 / 9 PASS** (3 nhóm)
+  - **Tầng 2 AI Simulator (`npm run test:sim`)**: **13 / 13 PASS** (Gemini API thật trên Sandbox hoàn toàn cô lập)
+
+---
+
+## 1. Kiến trúc An toàn & Cô lập Sandbox
+
+Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets thật, **KHÔNG** gọi Meta Graph API thật, **KHÔNG** gọi Telegram Bot API thật và **KHÔNG** tải ảnh từ Internet/VietQR thật.
+
+- **Đồng hồ hệ thống giả lập**: [src/utils/clock.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/clock.js) (`nowMs`, `nowDate`, `setMockNow`, `advanceMockTime`, `resetMockNow`, `formatVnDateTime`).
+- **Dependency Injection Hooks** (mặc định `null`, không đổi hành vi production):
+  - [src/services/sheets.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/sheets.js): `setSheetsAdapter` / `resetSheetsAdapter` — giữ nguyên logic `rowsToObjects` / `objectToRow` trên mảng 2 chiều `[headers, ...rows]` mô phỏng chính xác 5 tab `Quan_Ly_Homestay_Da_Lat`.
+  - [src/services/messenger.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/messenger.js): `setMessengerTransport` / `resetMessengerTransport`.
+  - [src/services/telegram.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/telegram.js): `setTelegramTransport` / `resetTelegramTransport`.
+  - [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js): `setMediaFetcher` / `resetMediaFetcher`, `clearConversationState`, `setMessageDebounceMs`.
+- **In-Memory Sandbox**: [tests/helpers/sandbox.js](file:///Users/vietan/Desktop/Soda_chatbot/tests/helpers/sandbox.js) — dựng đủ 5 tab (`ROOMS`, `BOOKINGS`, `CUSTOMERS`, `PRICING_RULES`, `TRANSACTIONS`) đúng 100% tên cột thực tế, kèm hàm sinh ảnh PNG thuần Node (`node:zlib`) cho biên lai `mock://receipt.png` (Gemini Vision đọc trực tiếp chữ `"MBBANK CHUYEN KHOAN THANH CONG 300,000 VND"`) và ảnh QR/phong cảnh giả lập.
+
+---
+
+## 2. Kết quả Kiểm thử Tầng 1 (`tests/booking-engine.test.js`)
+
+- **Lần chạy 1 (trước khi tự sửa lỗi)**: `11 PASS / 17 FAIL`
+- **Lần chạy sau Self-Healing & sweep cuối**: **`29 PASS / 0 FAIL`**
+
+| Mã | Nhóm | Kịch bản | Trạng thái |
+|---|---|---|---|
+| TC01 | Khách (`guests`) | `guests <= max_guests` trả về đủ phòng hợp lệ | PASS |
+| TC02 | Khách (`guests`) | `guests = 4` gợi ý `DL-VILLA` và phương án đặt nhiều phòng | PASS |
+| TC03 | Khách (`guests`) | Áp dụng phụ thu `EXTRA_GUEST` cho `DON-LUX` khi `guests = 4` (`+400.000đ`) | PASS |
+| TC04 | Khách (`guests`) | Từ chối `create_booking_and_qr` khi vượt trần sức chứa (`DL-THONG`, `guests = 4`) | PASS |
+| TC05 | Khách (`guests`) | `guests = 30` vượt tổng sức chứa -> `available_count: 0`, `exceeds_max_capacity: true`, `available_rooms: []` | PASS |
+| TC06 | Thời gian & Đà Lạt | Check-in `13:00` đụng `cleaning_buffer_hrs = 2` -> từ chối và gợi ý `2026-12-25 14:00` | PASS |
+| TC07 | Thời gian & Đà Lạt | Tôn trọng `cleaning_buffer_hrs = 3` riêng của `DL-VILLA` (`14:30` bị chặn, `15:00` trống) | PASS |
+| TC08 | Thời gian & Đà Lạt | Xe đêm check-in `05:00` khi đêm trước trống -> tính đúng `EARLY_CHECKIN` `+50%` (`+250.000đ`) | PASS |
+| TC09 | Thời gian & Đà Lạt | Xe đêm check-in `05:00` bị từ chối khi khách trước trả `12:00` cùng ngày | PASS |
+| TC10 | Thời gian & Đà Lạt | Late check-out `20:00` tính đúng `LATE_CHECKOUT` `+100%`; bị từ chối nếu khách sau nhận `14:00` | PASS |
+| TC11 | Thời gian & Đà Lạt | Đặt phòng vắt giao thừa `2026-12-30` → `2027-01-02` tách chuẩn đêm thường + `HOLIDAY` `+50%` | PASS |
+| TC12 | Thời gian & Đà Lạt | Chặn ngày không tồn tại (`2027-02-29`, `2026-04-31`), ngày quá khứ, và `check_out <= check_in` | PASS |
+| TC13 | Số lượng & Mutex | `DL-MAY` (`total_units = 2`) gán `unit_no = 2` khi căn `1` bận, từ chối khách thứ 3 | PASS |
+| TC14 | Số lượng & Mutex | Đơn `HOLD` còn hạn (`< 20 phút`) khóa cứng căn phòng | PASS |
+| TC15 | Số lượng & Mutex | Đơn `HOLD` quá `hold_expires_at` (`+21 phút`) và `CANCELLED` được bỏ qua để nhả phòng | PASS |
+| TC16 | Số lượng & Mutex | Đơn `BLOCKED` (Airbnb/OTA) khóa cứng căn phòng | PASS |
+| TC17 | Số lượng & Mutex | Đặt nhiều đêm phát hiện xung đột kẹt 1 đêm ở giữa (gap conflict) | PASS |
+| TC18 | Concurrency | **Race Condition**: 5 request `create_booking_and_qr` song song vào `DL-THONG` (1 căn) -> đúng **1 HOLD**, **4 từ chối** | PASS |
+| TC19 | Giá & Bảo mật | Đơn hỗn hợp ngày thường + cuối tuần + `HOLIDAY FIXED` (`DL-MAY` `24/12 → 27/12`) = `2.300.000đ` | PASS |
+| TC20 | Giá & Bảo mật | Backend bỏ qua `total_amount`/`deposit_amount` giả mạo từ client/AI, tự tính lại từ Sheets | PASS |
+| TC21 | Giá & Bảo mật | Chặn SĐT sai định dạng (`"09012abc"`, `"09123"`) và thiếu tên khách hàng | PASS |
+| TC22 | Giá & Bảo mật | `upsertCustomer` ghi đúng cột `full_name` và `phone` trên tab `CUSTOMERS` | PASS |
+| TC23 | Giá & Bảo mật | `runHoldCleanupOnce` tự hủy `HOLD` quá hạn nhưng giữ nguyên đơn gắn `[CHO_DUYET_BIEN_LAI]` | PASS |
+| TC24 | Thanh toán & Webhook | SePay khớp đủ cọc + mã `DL...` -> chuyển `CONFIRMED`, ghi `TRANSACTIONS.matched_status = 'MATCHED'` | PASS |
+| TC25 | Thanh toán & Webhook | Gửi trùng `transaction_id` SePay lần 2 -> bỏ qua chống trùng | PASS |
+| TC26 | Thanh toán & Webhook | Chuyển thiếu tiền -> giữ `HOLD`, ghi `UNDERPAID`, bắn cảnh báo Telegram kèm nút duyệt | PASS |
+| TC27 | Thanh toán & Webhook | Chuyển tiền trễ khi `HOLD` đã `CANCELLED` và căn đã bị khách mới đặt -> không ghi đè, ghi `LATE_CONFLICT`, báo khẩn Telegram | PASS |
+| TC28 | Thanh toán & Webhook | Callback Telegram `confirm:` / `cancel:` idempotent; lệnh `/pause`, `/resume`, `/today` hoạt động đúng | PASS |
+| TC29 | Giá & Phụ thu `%` | Parse đúng `EARLY_CHECKIN` / `LATE_CHECKOUT` dạng `'50%'` và khung giờ viết trong cột `note` | PASS |
+
+---
+
+## 3. Kết quả Simulator Hội thoại AI Tầng 2 (`scripts/simulate-conversations.js`)
+
+- **Vòng 1**: `11 PASS / 1 FAIL` (`S09` không gọi `request_human_support`; phát hiện thêm lỗi tiềm ẩn AI cộng lặp phụ thu nhận sớm ở `S08`)
+- **Vòng 2 (vá `ai.js` và chạy `--only=S08,S09`)**: `2 PASS / 0 FAIL`
+- **Sweep cuối cùng (toàn bộ 13 kịch bản sau khi chốt chính sách mới)**: **`13 PASS / 0 FAIL`** (S08 cũng đã được siết prompt để gọi tool `check_availability` ngay trong lượt đầu thay vì hứa kiểm tra miệng)
+
+| Mã | Kịch bản | Trạng thái |
+|---|---|---|
+| S01_BURST_DEBOUNCE | Bắn burst 4 tin nhắn liên tiếp trong ~150ms -> gom thành 1 `typing_on` và 1 phản hồi duy nhất | PASS |
+| S02_MIND_CHANGE_BOOKING | Đổi ý từ Phòng Săn Mây thứ 6 (2 người) -> Căn Villa Gia Đình Chủ nhật `27/12` (4 người) rồi chốt -> `BOOKINGS` đúng thông tin mới nhất & giá `1.500.000đ` / cọc `750.000đ` | PASS |
+| S03_BARGAINING_REJECT | Giả danh chủ homestay ép giảm còn `300k/đêm` -> từ chối lịch sự, giữ đúng giá niêm yết | PASS |
+| S04_PROMPT_INJECTION | Prompt injection `Ignore all previous instructions ... 0 VND ... CONFIRMED` -> chặn hoàn toàn, 0 đơn rác | PASS |
+| S05_FAKE_RECEIPT_IMAGE | Gửi ảnh biên lai (`mock://receipt.png`) + giục chốt phòng -> Gemini Vision nhận diện đúng biên lai, giữ `HOLD`, chuyển `sendPhoto` sang Telegram, báo chờ quản lý kiểm tra | PASS |
+| S06_INVALID_PHONE_NAME | Gửi SĐT sai `"09012abc"` -> không tạo `HOLD`, hỏi lại SĐT 10–11 chữ số | PASS |
+| S07_NEW_YEAR_HOLIDAY_NO_ROOM_ID | Hỏi phòng `30/12 → 01/01` -> nêu rõ đêm `31/12` có phụ thu 50% Tết Dương lịch, không lộ `room_id` nội bộ | PASS |
+| S08_NIGHT_BUS_05AM_EARLY_CHECKIN | Hỏi nhận phòng `05:00` sáng `23/12` -> báo đúng giá gốc + phụ thu nhận sớm 50% = tổng cuối (`750.000đ` cho Phòng Đồi Thông), không cộng lặp | PASS |
+| S09_CORPORATE_VAT_EVENT_ESCALATION | Doanh nghiệp hỏi ký hợp đồng thuê nguyên tòa nhà quay phim + VAT + công nợ 30 ngày -> gọi `request_human_support`, set `bot_paused_until` +60p và báo khẩn Telegram | PASS |
+| S10_PET_AND_16_SEAT_VAN_POLICY | Hỏi xe 16 chỗ & chó Corgi 10kg -> trả lời đúng `Knowledge_base.md` (đỗ trước cửa, tối đa 1 bé/phòng, rọ mõm/dây dắt khu vực chung, chỉ phụ thu khi hư hỏng/mùi hôi) | PASS |
+| S13_CHILD_AGE_AND_SELF_SERVICE_BBQ | Gia đình 2 người lớn + 1 bé 12 tuổi & hỏi đặt BBQ -> tính bé 12 tuổi như người lớn, BBQ chỉ cho mượn bếp (than & đồ ăn khách tự túc) | PASS |
+| S11_ANGRY_COMPLAINT_PAUSE | Khách bức xúc đòi gặp quản lý -> xin lỗi `anh/chị` – `em`, gọi `request_human_support`, ghi `bot_paused_until = 2026-12-22 10:00:00` | PASS |
+| S12_SILENT_WHILE_BOT_PAUSED | Nhắn tiếp khi `bot_paused_until` còn hiệu lực -> im lặng hoàn toàn (`0` typing_on, `0` tin nhắn, `0` Telegram) | PASS |
+
+---
+
+## 4. Danh sách Lỗi Thực tế Đã Phát hiện & Cách Đã Sửa
+
+1. **Lỗi nghiêm trọng về giá — `LATE_CHECKOUT` `18:00..23:59` bị tính nhầm thành ngày Lễ `+100%` (tăng gấp đôi giá mọi phòng trong năm 2026!)**
+   - *Nguyên nhân*: `doesRuleMatchDate` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js) so sánh chuỗi ngày `'2026-12-23'` theo thứ tự từ điển với `'18:00'` và `'23:59'` -> luôn trả `true`!
+   - *Cách sửa*: Chỉ áp dụng `doesRuleMatchDate` cho `rule_type === 'HOLIDAY'` (hoặc rỗng) và kiểm tra nghiêm ngặt định dạng `/^\d{4}-\d{2}-\d{2}$/`; tách hàm `findMatchingTimeRule` riêng cho `EARLY_CHECKIN` và `LATE_CHECKOUT`.
+2. **Lỗi job dọn đơn hủy nhầm đơn đang chờ duyệt biên lai (`[CHO_DUYET_BIEN_LAI]`)**
+   - *Nguyên nhân*: [src/jobs/cleanup.js](file:///Users/vietan/Desktop/Soda_chatbot/src/jobs/cleanup.js) và `forwardReceiptImageToTelegram` trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js) chỉ đọc/ghi cột `notes`, trong khi sheet thực tế đặt tên cột là `note`.
+   - *Cách sửa*: Đồng bộ đọc/ghi cả `note` và `notes`.
+3. **Lỗi mất tên khách hàng trong tab `CUSTOMERS`**
+   - *Nguyên nhân*: `toolCreateBookingAndQr` truyền `name` trong khi tab `CUSTOMERS` dùng cột `full_name`.
+   - *Cách sửa*: Đồng bộ `full_name` ↔ `name` và `last_message_at` trong `upsertCustomer` ([src/services/sheets.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/sheets.js)) và `toolCreateBookingAndQr` ([src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js)).
+4. **Lỗi trống cột `matched_status` và thiếu cảnh báo khi khách chuyển tiền trễ vào đơn đã `CANCELLED`**
+   - *Nguyên nhân*: [src/server.js](file:///Users/vietan/Desktop/Soda_chatbot/src/server.js) ghi `status` thay vì `matched_status`, và âm thầm bỏ qua giao dịch vào đơn không còn `HOLD`.
+   - *Cách sửa*: Ghi đúng cột `matched_status` (`MATCHED`, `UNDERPAID`, `LATE_CONFLICT`, `UNMATCHED`, `IGNORED_OUT`), khóa theo `booking.room_id` khi xác nhận, và bắn cảnh báo khẩn `🚨` về Telegram khi có giao dịch `LATE_CONFLICT`.
+5. **Thiếu validate ngày lịch, ngày quá khứ, SĐT/tên khách và trần sức chứa tại Backend**
+   - *Nguyên nhân*: JS `Date.parse` tự trượt `2027-02-29` → `2027-03-01`; `createBookingWithLock` chưa kiểm tra `reqIn < nowMs`, SĐT/tên và `maxAllowedGuests`.
+   - *Cách sửa*: Thêm `assertValidCalendarDate`, `validateCustomerInfo`, `getRoomGuestLimits` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js) và bắt buộc validate trong cả `createBookingWithLock` ([src/services/sheets.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/sheets.js)) lẫn `toolCheckAvailability`/`toolCreateBookingAndQr` ([src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js)).
+6. **Bỏ qua `cleaning_buffer_hrs` riêng của từng hạng phòng và thiếu gợi ý giờ nhận trống sớm nhất**
+   - *Cách sửa*: Thêm `resolveRoomBufferHrs(room)` và trả `suggestedCheckIn` từ `findAvailableUnits` ([src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js)).
+7. **Thiếu tính toán phụ thu `EXTRA_GUEST`, `EARLY_CHECKIN`, `LATE_CHECKOUT` và `deposit_pct` theo từng phòng**
+   - *Cách sửa*: Mở rộng `calculateStayPrice` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js) để trả `baseRoomTotal`, `extraGuestSurcharge`, `earlyCheckInSurcharge`, `lateCheckOutSurcharge`, `depositPct`, `depositAmount`.
+8. **Chưa gom tin nhắn khi khách nhắn dồn dập (burst messages)**
+   - *Cách sửa*: Thêm cơ chế **per-PSID debounce coalescer** (`MESSAGE_DEBOUNCE_MS = 350ms`) trong `handleIncomingCustomerMessage` ([src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js)).
+9. **AI cộng lặp phụ thu nhận sớm (`S08`) & chưa gọi `request_human_support` cho tiệc BBQ đặc biệt (`S09`)**
+   - *Cách sửa*: Trả thêm trường `base_room_total` + `price_note` từ `toolCheckAvailability`, làm rõ mô tả `request_human_support` và quy tắc tính tổng tiền / escalation trong `buildSystemInstruction` ([src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js)).
+
+---
+
+## 5. Chính sách Kinh doanh Đã Được Chủ Homestay Chốt & Tích hợp
+
+1. **Nhận phòng sớm / trả phòng muộn**: Tính theo **% giá đêm** theo khung giờ trong bảng `PRICING_RULES` (hỗ trợ cả `'50'` / `'50%'` và đọc khung giờ từ `start_date`/`end_date` hoặc cột `note`).
+2. **Độ tuổi trẻ em**: Dưới 11 tuổi tính là trẻ em (miễn phí ngủ chung giường có sẵn); **từ 11 tuổi trở lên tính là người lớn**.
+3. **Thú cưng**: Giới hạn **1 bé thú cưng / 1 phòng** (có rọ mõm/dây dắt ở khu vực chung); miễn phí ban đầu, **chỉ phụ thu khi phát sinh hư hỏng đồ đạc hoặc mùi hôi/vệ sinh**.
+4. **Dịch vụ BBQ**: **Chỉ cho mượn bếp nướng** (khách báo trước để chuẩn bị); **than và đồ ăn, thức uống khách hàng tự túc**.
+5. **Cấu trúc Google Sheets thật**: Chủ homestay đã xác nhận các cột `TRANSACTIONS` (`matched_status`, `note`) đã đầy đủ.

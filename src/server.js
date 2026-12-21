@@ -22,6 +22,7 @@ import {
 } from './services/sheets.js';
 import { handleIncomingCustomerMessage, pendingReceiptBookings } from './services/ai.js';
 import { getVnDateParts, parseVnDateTime, parseVndAmount } from './utils/availability.js';
+import { nowMs, nowDate } from './utils/clock.js';
 import { startHoldCleanupJob } from './jobs/cleanup.js';
 
 const app = express();
@@ -139,7 +140,7 @@ function formatCurrentVnTime() {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-  }).format(new Date());
+  }).format(nowDate());
 }
 
 async function updateTelegramActionMessage(cq, statusFooter) {
@@ -200,7 +201,7 @@ async function handleTelegramCommand(message) {
   }
 
   if (command === 'today') {
-    const todayStr = getVnDateParts(Date.now()).dateStr;
+    const todayStr = getVnDateParts(nowMs()).dateStr;
     const [bookings, rooms] = await Promise.all([getBookings(), getRooms()]);
     const roomMap = new Map(rooms.map((r) => [String(r.room_id).trim(), r.room_name || r.room_id]));
 
@@ -241,6 +242,131 @@ async function handleTelegramCommand(message) {
   }
 }
 
+export async function processTelegramUpdate(body) {
+  const callbackQuery = body?.callback_query;
+  const message = body?.message;
+
+  if (callbackQuery) {
+    await handleCallbackQuery(callbackQuery, {
+      confirm: async ({ payload: bookingId, callbackQuery: cq }) => {
+        const cleanId = String(bookingId).trim();
+        return withRoomLock(`BOOKING_${cleanId}`, async () => {
+          const [bookings, rooms] = await Promise.all([
+            getBookings(),
+            getRooms().catch(() => []),
+          ]);
+          const existing = bookings.find(
+            (b) => String(b.booking_id || '').trim() === cleanId
+          );
+          if (!existing) {
+            return { text: `Không tìm thấy đơn ${cleanId} trên Google Sheets.`, showAlert: true };
+          }
+
+          const currentStatus = String(existing.status || '').trim().toUpperCase();
+          if (currentStatus === 'CONFIRMED') {
+            await updateTelegramActionMessage(
+              cq,
+              `✅ <b>ĐƠN ĐÃ ĐƯỢC CHỐT TRƯỚC ĐÓ</b> (trên Google Sheets)`
+            );
+            return { text: `Đơn ${cleanId} đã được chốt trước đó rồi.` };
+          }
+          if (currentStatus === 'CANCELLED') {
+            await updateTelegramActionMessage(
+              cq,
+              `⚠️ <b>ĐƠN ĐÃ BỊ HỦY TRƯỚC ĐÓ</b> (trên Google Sheets)`
+            );
+            return { text: `Đơn ${cleanId} đã bị hủy trước đó, không thể chốt.`, showAlert: true };
+          }
+
+          pendingReceiptBookings.delete(cleanId);
+          const approver = formatApproverName(cq.from);
+          const timeStr = formatCurrentVnTime();
+          const prevNote = String(existing.note || existing.notes || '').trim();
+          const auditTag = `[CONFIRMED by ${approver} at ${timeStr}]`;
+          const nextNote = prevNote ? `${prevNote} ${auditTag}` : auditTag;
+
+          const updated = await updateBookingStatus(cleanId, {
+            status: 'CONFIRMED',
+            hold_expires_at: '',
+            note: nextNote,
+            notes: nextNote,
+          });
+
+          await updateTelegramActionMessage(
+            cq,
+            `✅ <b>ĐÃ XÁC NHẬN CỌC (CHỐT)</b>\n• Duyệt bởi: ${approver}\n• Thời gian: ${timeStr}`
+          );
+
+          if (updated.psid) {
+            const roomName =
+              rooms.find(
+                (r) => String(r.room_id || '').trim() === String(updated.room_id || '').trim()
+              )?.room_name || 'homestay';
+            await sendText(
+              updated.psid,
+              `Dạ homestay đã nhận được tiền cọc cho mã đơn ${cleanId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${updated.unit_no}, nhận phòng ${updated.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
+            );
+          }
+          return { text: `Đã chốt đơn ${cleanId} trên Google Sheets` };
+        });
+      },
+      cancel: async ({ payload: bookingId, callbackQuery: cq }) => {
+        const cleanId = String(bookingId).trim();
+        return withRoomLock(`BOOKING_${cleanId}`, async () => {
+          const bookings = await getBookings();
+          const existing = bookings.find(
+            (b) => String(b.booking_id || '').trim() === cleanId
+          );
+          if (!existing) {
+            return { text: `Không tìm thấy đơn ${cleanId} trên Google Sheets.`, showAlert: true };
+          }
+
+          const currentStatus = String(existing.status || '').trim().toUpperCase();
+          if (currentStatus === 'CANCELLED') {
+            await updateTelegramActionMessage(
+              cq,
+              `❌ <b>ĐƠN ĐÃ ĐƯỢC NHẢ PHÒNG TRƯỚC ĐÓ</b> (trên Google Sheets)`
+            );
+            return { text: `Đơn ${cleanId} đã được hủy trước đó rồi.` };
+          }
+
+          pendingReceiptBookings.delete(cleanId);
+          const approver = formatApproverName(cq.from);
+          const timeStr = formatCurrentVnTime();
+          const prevNote = String(existing.note || existing.notes || '').trim();
+          const auditTag = `[CANCELLED by ${approver} at ${timeStr}]`;
+          const nextNote = prevNote ? `${prevNote} ${auditTag}` : auditTag;
+
+          const updated = await updateBookingStatus(cleanId, {
+            status: 'CANCELLED',
+            hold_expires_at: '',
+            note: nextNote,
+            notes: nextNote,
+          });
+
+          await updateTelegramActionMessage(
+            cq,
+            `❌ <b>ĐÃ HỦY / NHẢ PHÒNG</b>\n• Xử lý bởi: ${approver}\n• Thời gian: ${timeStr}`
+          );
+
+          if (updated.psid) {
+            await sendText(
+              updated.psid,
+              `Dạ mã đơn ${cleanId} đã được hủy và nhả phòng theo cập nhật mới nhất ạ. Nếu cần hỗ trợ đặt lại phòng khác, anh/chị cứ nhắn em nhé!`
+            );
+          }
+          return { text: `Đã hủy đơn ${cleanId} trên Google Sheets` };
+        });
+      },
+    });
+    return;
+  }
+
+  if (message?.text) {
+    await handleTelegramCommand(message);
+  }
+}
+
 async function telegramWebhookHandler(req, res) {
   if (!verifyTelegramSecret(req)) {
     return res.sendStatus(403);
@@ -248,136 +374,12 @@ async function telegramWebhookHandler(req, res) {
 
   res.sendStatus(200);
 
-  const callbackQuery = req.body?.callback_query;
-  const message = req.body?.message;
-
-  if (callbackQuery) {
-    setImmediate(() => {
-      handleCallbackQuery(callbackQuery, {
-        confirm: async ({ payload: bookingId, callbackQuery: cq }) => {
-          const cleanId = String(bookingId).trim();
-          return withRoomLock(`BOOKING_${cleanId}`, async () => {
-            const [bookings, rooms] = await Promise.all([
-              getBookings(),
-              getRooms().catch(() => []),
-            ]);
-            const existing = bookings.find(
-              (b) => String(b.booking_id || '').trim() === cleanId
-            );
-            if (!existing) {
-              return { text: `Không tìm thấy đơn ${cleanId} trên Google Sheets.`, showAlert: true };
-            }
-
-            const currentStatus = String(existing.status || '').trim().toUpperCase();
-            if (currentStatus === 'CONFIRMED') {
-              await updateTelegramActionMessage(
-                cq,
-                `✅ <b>ĐƠN ĐÃ ĐƯỢC CHỐT TRƯỚC ĐÓ</b> (trên Google Sheets)`
-              );
-              return { text: `Đơn ${cleanId} đã được chốt trước đó rồi.` };
-            }
-            if (currentStatus === 'CANCELLED') {
-              await updateTelegramActionMessage(
-                cq,
-                `⚠️ <b>ĐƠN ĐÃ BỊ HỦY TRƯỚC ĐÓ</b> (trên Google Sheets)`
-              );
-              return { text: `Đơn ${cleanId} đã bị hủy trước đó, không thể chốt.`, showAlert: true };
-            }
-
-            pendingReceiptBookings.delete(cleanId);
-            const approver = formatApproverName(cq.from);
-            const timeStr = formatCurrentVnTime();
-            const prevNote = String(existing.note || existing.notes || '').trim();
-            const auditTag = `[CONFIRMED by ${approver} at ${timeStr}]`;
-            const nextNote = prevNote ? `${prevNote} ${auditTag}` : auditTag;
-
-            const updated = await updateBookingStatus(cleanId, {
-              status: 'CONFIRMED',
-              hold_expires_at: '',
-              note: nextNote,
-              notes: nextNote,
-            });
-
-            await updateTelegramActionMessage(
-              cq,
-              `✅ <b>ĐÃ XÁC NHẬN CỌC (CHỐT)</b>\n• Duyệt bởi: ${approver}\n• Thời gian: ${timeStr}`
-            );
-
-            if (updated.psid) {
-              const roomName =
-                rooms.find(
-                  (r) => String(r.room_id || '').trim() === String(updated.room_id || '').trim()
-                )?.room_name || 'homestay';
-              await sendText(
-                updated.psid,
-                `Dạ homestay đã nhận được tiền cọc cho mã đơn ${cleanId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${updated.unit_no}, nhận phòng ${updated.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
-              );
-            }
-            return { text: `Đã chốt đơn ${cleanId} trên Google Sheets` };
-          });
-        },
-        cancel: async ({ payload: bookingId, callbackQuery: cq }) => {
-          const cleanId = String(bookingId).trim();
-          return withRoomLock(`BOOKING_${cleanId}`, async () => {
-            const bookings = await getBookings();
-            const existing = bookings.find(
-              (b) => String(b.booking_id || '').trim() === cleanId
-            );
-            if (!existing) {
-              return { text: `Không tìm thấy đơn ${cleanId} trên Google Sheets.`, showAlert: true };
-            }
-
-            const currentStatus = String(existing.status || '').trim().toUpperCase();
-            if (currentStatus === 'CANCELLED') {
-              await updateTelegramActionMessage(
-                cq,
-                `❌ <b>ĐƠN ĐÃ ĐƯỢC NHẢ PHÒNG TRƯỚC ĐÓ</b> (trên Google Sheets)`
-              );
-              return { text: `Đơn ${cleanId} đã được hủy trước đó rồi.` };
-            }
-
-            pendingReceiptBookings.delete(cleanId);
-            const approver = formatApproverName(cq.from);
-            const timeStr = formatCurrentVnTime();
-            const prevNote = String(existing.note || existing.notes || '').trim();
-            const auditTag = `[CANCELLED by ${approver} at ${timeStr}]`;
-            const nextNote = prevNote ? `${prevNote} ${auditTag}` : auditTag;
-
-            const updated = await updateBookingStatus(cleanId, {
-              status: 'CANCELLED',
-              hold_expires_at: '',
-              note: nextNote,
-              notes: nextNote,
-            });
-
-            await updateTelegramActionMessage(
-              cq,
-              `❌ <b>ĐÃ HỦY / NHẢ PHÒNG</b>\n• Xử lý bởi: ${approver}\n• Thời gian: ${timeStr}`
-            );
-
-            if (updated.psid) {
-              await sendText(
-                updated.psid,
-                `Dạ mã đơn ${cleanId} đã được hủy và nhả phòng theo cập nhật mới nhất ạ. Nếu cần hỗ trợ đặt lại phòng khác, anh/chị cứ nhắn em nhé!`
-              );
-            }
-            return { text: `Đã hủy đơn ${cleanId} trên Google Sheets` };
-          });
-        },
-      }).catch((err) => {
-        console.error('[Telegram] Callback error:', err);
-      });
+  const body = req.body;
+  setImmediate(() => {
+    processTelegramUpdate(body).catch((err) => {
+      console.error('[Telegram] Async update error:', err);
     });
-    return;
-  }
-
-  if (message?.text) {
-    setImmediate(() => {
-      handleTelegramCommand(message).catch((err) => {
-        console.error('[Telegram] Command error:', err);
-      });
-    });
-  }
+  });
 }
 
 /**
@@ -439,7 +441,7 @@ async function processSepayWebhook(payload) {
     );
     if (alreadyProcessed) {
       console.log(`[SePay] Duplicate transaction_id ignored: ${transactionId}`);
-      return;
+      return { duplicate: true };
     }
 
     const managerChatId =
@@ -458,12 +460,14 @@ async function processSepayWebhook(payload) {
         transfer_amount: transferAmount,
         transfer_content: transferContent,
         booking_id: '',
+        matched_status: 'IGNORED_OUT',
         status: 'IGNORED_OUT',
+        note: 'Giao dịch tiền ra',
       });
       return;
     }
 
-    // 2. Tìm đơn HOLD theo mã DLyymmdd-XX, hoặc fallback theo Số điện thoại trong nội dung CK
+    // 2. Tìm đơn theo mã DLyymmdd-XX, hoặc fallback theo Số điện thoại trong nội dung CK
     const bookings = await getBookings();
     const codeMatch = transferContent.match(/\b(DL\d{6}-[A-Z0-9]{2})\b/i);
 
@@ -475,7 +479,6 @@ async function processSepayWebhook(payload) {
         (b) => String(b.booking_id || '').trim().toUpperCase() === bookingId
       );
     } else {
-      // Trích xuất chuỗi số 9-11 chữ số từ transferContent (phòng trường hợp ngân hàng giữ hoặc bỏ số 0 đầu)
       const digitTokens = transferContent.match(/\d{9,11}/g) || [];
       if (digitTokens.length > 0) {
         const normalizedTokens = digitTokens.map((d) => d.slice(-9));
@@ -490,7 +493,6 @@ async function processSepayWebhook(payload) {
           booking = holdMatches[0];
           bookingId = String(booking.booking_id || '').trim().toUpperCase();
         } else if (holdMatches.length > 1) {
-          // Ưu tiên đơn có deposit_amount khớp đúng số tiền chuyển, nếu không lấy đơn HOLD mới nhất
           booking =
             holdMatches.find(
               (b) => parseVndAmount(b.deposit_amount, 0) === transferAmount
@@ -510,38 +512,22 @@ async function processSepayWebhook(payload) {
         transfer_amount: transferAmount,
         transfer_content: transferContent,
         booking_id: bookingId,
+        matched_status: bookingId ? 'BOOKING_NOT_FOUND' : 'UNMATCHED',
         status: bookingId ? 'BOOKING_NOT_FOUND' : 'UNMATCHED',
+        note: 'Không tìm thấy đơn phù hợp',
       });
       return;
     }
 
-    if (String(booking.status || '').trim().toUpperCase() !== 'HOLD') {
-      await appendTransaction({
-        transaction_id: transactionId,
-        gateway: payload.gateway || '',
-        transaction_date: payload.transactionDate || '',
-        account_number: payload.accountNumber || '',
-        transfer_type: transferType,
-        transfer_amount: transferAmount,
-        transfer_content: transferContent,
-        booking_id: bookingId,
-        status: `BOOKING_${booking.status}`,
-      });
-      return;
-    }
-
+    const bookingStatus = String(booking.status || '').trim().toUpperCase();
     const depositAmount = parseVndAmount(booking.deposit_amount, 0);
     const gName = booking.customer_name || booking.guest_name || 'N/A';
     const gPhone = booking.phone || booking.guest_phone || 'N/A';
 
-    // 3. Kiểm tra số tiền chuyển khoản
-    if (transferAmount >= depositAmount) {
-      pendingReceiptBookings.delete(bookingId);
-      await updateBookingStatus(bookingId, {
-        status: 'CONFIRMED',
-        hold_expires_at: '',
-      });
-
+    // Đơn không còn ở trạng thái HOLD (ví dụ khách chuyển tiền trễ sau khi đơn đã CANCELLED)
+    if (bookingStatus !== 'HOLD') {
+      const isLateCancelled = bookingStatus === 'CANCELLED';
+      const matchedStatus = isLateCancelled ? 'LATE_CONFLICT' : `BOOKING_${bookingStatus}`;
       await appendTransaction({
         transaction_id: transactionId,
         gateway: payload.gateway || '',
@@ -551,82 +537,133 @@ async function processSepayWebhook(payload) {
         transfer_amount: transferAmount,
         transfer_content: transferContent,
         booking_id: bookingId,
-        status: 'MATCHED_CONFIRMED',
+        matched_status: matchedStatus,
+        status: matchedStatus,
+        note: isLateCancelled
+          ? 'Khách chuyển tiền trễ sau khi đơn đã hủy — cần quản lý kiểm tra hoàn tiền/đổi phòng'
+          : `Đơn đang ở trạng thái ${bookingStatus}`,
       });
 
-      await sendTelegramMessage(
-        managerChatId,
-        [
-          `💸 <b>TỰ ĐỘNG KHỚP CỌC</b>`,
-          `• Mã đơn: <code>${bookingId}</code>`,
-          `• Khách: ${gName} (${gPhone})`,
-          `• Phòng: ${booking.room_id} (Căn ${booking.unit_no})`,
-          `• Số tiền nhận: <b>${transferAmount.toLocaleString('vi-VN')}đ</b> (Yêu cầu cọc: ${depositAmount.toLocaleString('vi-VN')}đ)`,
-          `• Mã GD SePay: <code>${transactionId}</code>`,
-        ].join('\n'),
-        { parseMode: 'HTML' }
-      ).catch((err) => {
-        console.warn('[SePay] Telegram notify failed:', err.message);
-      });
-
-      if (booking.psid) {
-        const rooms = await getRooms().catch(() => []);
-        const roomName =
-          rooms.find(
-            (r) => String(r.room_id || '').trim() === String(booking.room_id || '').trim()
-          )?.room_name || 'homestay';
-        await sendText(
-          booking.psid,
-          `Dạ homestay đã tự động nhận được tiền cọc ${transferAmount.toLocaleString('vi-VN')}đ cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${booking.unit_no}, nhận phòng ${booking.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
+      if (isLateCancelled) {
+        await sendTelegramMessage(
+          managerChatId,
+          [
+            `🚨 <b>CẢNH BÁO KHẨN: KHÁCH CHUYỂN TIỀN TRỄ (ĐƠN ĐÃ HỦY)</b>`,
+            `• Mã đơn: <code>${bookingId}</code>`,
+            `• Khách: ${gName} (${gPhone})`,
+            `• Phòng cũ: ${booking.room_id} (Căn ${booking.unit_no})`,
+            `• Lịch: ${booking.check_in} → ${booking.check_out}`,
+            `• Số tiền nhận: <b>${transferAmount.toLocaleString('vi-VN')}đ</b>`,
+            `• Mã GD SePay: <code>${transactionId}</code>`,
+            `⚠️ <b>KHÔNG tự động xác nhận đè đơn mới.</b> Vui lòng kiểm tra phòng trống để đổi phòng hoặc hoàn tiền cho khách.`,
+          ].join('\n'),
+          { parseMode: 'HTML' }
         ).catch((err) => {
-          console.warn('[SePay] Messenger notify failed:', err.message);
+          console.warn('[SePay] Telegram late conflict alert failed:', err.message);
         });
       }
-    } else {
-      // Chuyển thiếu tiền: giữ nguyên HOLD và cảnh báo quản lý kiểm tra
-      await appendTransaction({
-        transaction_id: transactionId,
-        gateway: payload.gateway || '',
-        transaction_date: payload.transactionDate || '',
-        account_number: payload.accountNumber || '',
-        transfer_type: transferType,
-        transfer_amount: transferAmount,
-        transfer_content: transferContent,
-        booking_id: bookingId,
-        status: 'UNDERPAID_HOLD',
-      });
-
-      const shortfall = depositAmount - transferAmount;
-      await sendTelegramMessage(
-        managerChatId,
-        [
-          `⚠️ <b>KHÁCH CHUYỂN THIẾU TIỀN CỌC (GIỮ NGUYÊN HOLD)</b>`,
-          `• Mã đơn: <code>${bookingId}</code>`,
-          `• Khách: ${gName} (${gPhone})`,
-          `• Đã nhận: <b>${transferAmount.toLocaleString('vi-VN')}đ</b>`,
-          `• Tiền cọc yêu cầu: <b>${depositAmount.toLocaleString('vi-VN')}đ</b> (Thiếu ${shortfall.toLocaleString('vi-VN')}đ)`,
-          `• Mã GD SePay: <code>${transactionId}</code>`,
-          `Vui lòng kiểm tra và liên hệ khách hoặc bấm chốt thủ công nếu đồng ý.`,
-        ].join('\n'),
-        {
-          parseMode: 'HTML',
-          inlineKeyboard: [
-            [
-              {
-                text: '✅ Chấp nhận & Chốt đơn',
-                callback_data: `confirm:${bookingId}`,
-              },
-              {
-                text: '❌ Hủy / Nhả phòng',
-                callback_data: `cancel:${bookingId}`,
-              },
-            ],
-          ],
-        }
-      ).catch((err) => {
-        console.warn('[SePay] Telegram underpaid alert failed:', err.message);
-      });
+      return;
     }
+
+    // 3. Kiểm tra số tiền chuyển khoản (khóa theo room_id để chống xung đột)
+    await withRoomLock(booking.room_id, async () => {
+      if (transferAmount >= depositAmount) {
+        pendingReceiptBookings.delete(bookingId);
+        await updateBookingStatus(bookingId, {
+          status: 'CONFIRMED',
+          hold_expires_at: '',
+        });
+
+        await appendTransaction({
+          transaction_id: transactionId,
+          gateway: payload.gateway || '',
+          transaction_date: payload.transactionDate || '',
+          account_number: payload.accountNumber || '',
+          transfer_type: transferType,
+          transfer_amount: transferAmount,
+          transfer_content: transferContent,
+          booking_id: bookingId,
+          matched_status: 'MATCHED',
+          status: 'MATCHED',
+          note: 'Tự động khớp đủ cọc',
+        });
+
+        await sendTelegramMessage(
+          managerChatId,
+          [
+            `💸 <b>TỰ ĐỘNG KHỚP CỌC</b>`,
+            `• Mã đơn: <code>${bookingId}</code>`,
+            `• Khách: ${gName} (${gPhone})`,
+            `• Phòng: ${booking.room_id} (Căn ${booking.unit_no})`,
+            `• Số tiền nhận: <b>${transferAmount.toLocaleString('vi-VN')}đ</b> (Yêu cầu cọc: ${depositAmount.toLocaleString('vi-VN')}đ)`,
+            `• Mã GD SePay: <code>${transactionId}</code>`,
+          ].join('\n'),
+          { parseMode: 'HTML' }
+        ).catch((err) => {
+          console.warn('[SePay] Telegram notify failed:', err.message);
+        });
+
+        if (booking.psid) {
+          const rooms = await getRooms().catch(() => []);
+          const roomName =
+            rooms.find(
+              (r) => String(r.room_id || '').trim() === String(booking.room_id || '').trim()
+            )?.room_name || 'homestay';
+          await sendText(
+            booking.psid,
+            `Dạ homestay đã tự động nhận được tiền cọc ${transferAmount.toLocaleString('vi-VN')}đ cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${booking.unit_no}, nhận phòng ${booking.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
+          ).catch((err) => {
+            console.warn('[SePay] Messenger notify failed:', err.message);
+          });
+        }
+      } else {
+        // Chuyển thiếu tiền: giữ nguyên HOLD và cảnh báo quản lý kiểm tra
+        const shortfall = depositAmount - transferAmount;
+        await appendTransaction({
+          transaction_id: transactionId,
+          gateway: payload.gateway || '',
+          transaction_date: payload.transactionDate || '',
+          account_number: payload.accountNumber || '',
+          transfer_type: transferType,
+          transfer_amount: transferAmount,
+          transfer_content: transferContent,
+          booking_id: bookingId,
+          matched_status: 'UNDERPAID',
+          status: 'UNDERPAID',
+          note: `Chuyển thiếu ${shortfall.toLocaleString('vi-VN')}đ`,
+        });
+
+        await sendTelegramMessage(
+          managerChatId,
+          [
+            `⚠️ <b>KHÁCH CHUYỂN THIẾU TIỀN CỌC (GIỮ NGUYÊN HOLD)</b>`,
+            `• Mã đơn: <code>${bookingId}</code>`,
+            `• Khách: ${gName} (${gPhone})`,
+            `• Đã nhận: <b>${transferAmount.toLocaleString('vi-VN')}đ</b>`,
+            `• Tiền cọc yêu cầu: <b>${depositAmount.toLocaleString('vi-VN')}đ</b> (Thiếu ${shortfall.toLocaleString('vi-VN')}đ)`,
+            `• Mã GD SePay: <code>${transactionId}</code>`,
+            `Vui lòng kiểm tra và liên hệ khách hoặc bấm chốt thủ công nếu đồng ý.`,
+          ].join('\n'),
+          {
+            parseMode: 'HTML',
+            inlineKeyboard: [
+              [
+                {
+                  text: '✅ Chấp nhận & Chốt đơn',
+                  callback_data: `confirm:${bookingId}`,
+                },
+                {
+                  text: '❌ Hủy / Nhả phòng',
+                  callback_data: `cancel:${bookingId}`,
+                },
+              ],
+            ],
+          }
+        ).catch((err) => {
+          console.warn('[SePay] Telegram underpaid alert failed:', err.message);
+        });
+      }
+    });
   });
 }
 
@@ -682,4 +719,4 @@ if (isDirectRun) {
   });
 }
 
-export { app, processMessengerWebhook };
+export { app, processMessengerWebhook, processSepayWebhook };

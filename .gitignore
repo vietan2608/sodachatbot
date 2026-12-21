@@ -16,3 +16,7 @@ service-account.json
 *.log
 npm-debug.log*
 .DS_Store
+
+# Local media & temporary test outputs
+room_images/
+tests/last-sim-results.json
