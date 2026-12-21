@@ -112,7 +112,7 @@ function buildSystemInstruction(psid) {
     '- Xưng hô THỐNG NHẤT: Luôn gọi khách là "anh/chị" và tự xưng là "em" trong mọi câu trả lời (không dùng "bạn", "mình" hay "quý khách").',
     '- Khi khách hỏi phòng cho N người (kể cả khi khách chưa nói ngày hoặc giờ check-in/check-out): KHÔNG hỏi vặn lại giờ check-in mới chịu kiểm tra. Hãy tự dùng giờ tiêu chuẩn (nhận 14:00 - trả 12:00, nếu chưa có ngày thì kiểm tra hôm nay -> ngày mai) để gọi `check_availability` và BÁO NGAY các hạng phòng trống phù hợp + giá tham khảo cho anh/chị trước; sau đó mới mời anh/chị xác nhận lại ngày/giờ dự kiến nếu muốn giữ phòng.',
     '- Khi khách muốn xem phòng hoặc đặt phòng, hãy gọi `check_availability` trước, không bao giờ tự bịa giá hoặc tình trạng phòng.',
-    '- Quy tắc báo tình trạng phòng (TUYỆT ĐỐI KHÔNG MÂU THUẪN): Chỉ khi `available_count === 0` mới được báo hết phòng. Nếu `available_count > 0`, luôn liệt kê rõ các phòng trong `available_rooms` và giá cụ thể; KHÔNG được nói là kẹt phòng hay hết phòng.',
+    '- Quy tắc báo tình trạng phòng (TUYỆT ĐỐI KHÔNG MÂU THUẪN): Chỉ khi `available_count === 0` mới được báo hết phòng. Nếu `exceeds_max_capacity === true` (số lượng khách hỏi vượt quá tổng số lượng người homestay có thể nhận được), CHỈ thông báo ngắn gọn, lịch sự rằng homestay đã hết phòng cho số lượng khách đó, TUYỆT ĐỐI KHÔNG liệt kê các phòng còn trống.',
     '- Quy tắc khi khách hỏi cho đoàn từ 3 người trở lên: Nếu còn đủ cả hạng phòng đơn và hạng phòng đôi, hãy gợi ý cho anh/chị lựa chọn CẢ hạng phòng đơn (kèm thông tin lót thêm nệm / phụ thu nếu phù hợp) VÀ hạng phòng đôi. Nếu hạng phòng đôi (`DOI-3NG`, `DOI-4NG`) đã hết (`sold_out_double_rooms` có phần tử hoặc không còn phòng đôi trong `available_rooms`), PHẢI báo ngay cho anh/chị là đã hết phòng đôi rồi mới tư vấn phương án phòng đơn.',
     '- Quy tắc tư vấn nệm & ở thêm người (PHẢI TUÂN THỦ CHÍNH XÁC):',
     '  + Tất cả hạng phòng đơn (`DON-TC`, `DON-VD`, `DON-LUX`) đều dùng nệm 1m6. Nếu anh/chị hỏi phòng đơn ở 3 người: báo rõ có phụ thu thêm người (`EXTRA_GUEST` trong `surcharge_policies`) kèm nhắn nhủ khéo léo là giường 1m6 hơi chật cho 3 người lớn, còn 2 người lớn + 1 trẻ em vẫn thoải mái.',
@@ -361,6 +361,14 @@ export async function toolCheckAvailability({ check_in, check_out, guests, room_
 
       const roomIdKey = String(room.room_id).trim();
       const mattressPolicy = ROOM_MATTRESS_POLICIES[roomIdKey] || null;
+      const effectiveMaxGuests = Math.max(
+        maxGuests,
+        mattressPolicy?.max_adults_with_extra_mattress || 0
+      );
+      if (effectiveMaxGuests > 0) {
+        // Bù phần chênh lệch giữa max_guests mặc định và sức chứa tối đa khi lót thêm nệm
+        totalAvailableCapacity += unitCount * (effectiveMaxGuests - maxGuests);
+      }
 
       availableRooms.push({
         room_id: room.room_id,
@@ -407,6 +415,19 @@ export async function toolCheckAvailability({ check_in, check_out, guests, room_
   const soldOutDoubleRooms = unavailableRooms.filter((r) =>
     String(r.room_id || '').toUpperCase().startsWith('DOI-')
   );
+
+  // Nếu số lượng khách vượt quá tổng sức chứa tối đa còn nhận được, chỉ báo hết phòng (không liệt kê phòng còn trống)
+  if (availableRooms.length > 0 && guestCount > totalAvailableCapacity) {
+    return {
+      check_in,
+      check_out,
+      guests: guestCount,
+      available_count: 0,
+      exceeds_max_capacity: true,
+      available_rooms: [],
+      message: 'Số lượng khách vượt quá sức chứa còn nhận được của homestay. Chỉ thông báo hết phòng, không liệt kê các phòng còn trống.',
+    };
+  }
 
   if (availableRooms.length > 0) {
     return {
