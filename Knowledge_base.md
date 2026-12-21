@@ -7,7 +7,7 @@
 
 # GIỜ GIẤC & CHÍNH SÁCH
 - Nhận phòng tiêu chuẩn: 14:00 | Trả phòng tiêu chuẩn: 12:00.
-- Nhận phòng sớm / trả muộn: Phụ thuộc tình trạng phòng trống (liên hệ/check bằng hệ thống).
+- Nhận phòng sớm (trước 14:00) / trả phòng muộn (sau 12:00): Hỗ trợ tùy tình trạng phòng trống và áp dụng phụ thu theo khung giờ trong bảng `PRICING_RULES` (gọi `check_availability` để kiểm tra phòng trống và đọc đúng mức phụ thu).
 - Đặt cọc: 50% tổng tiền phòng để giữ chỗ chính thức. Phần còn lại thanh toán khi nhận phòng.
 - Chính sách đổi/hủy: Báo trước 7 ngày được bảo lưu cọc 1 lần trong 60 ngày; báo sát ngày không hoàn cọc.
 - Tiện ích: Wifi, nước nóng, máy sấy tóc, Smart TV, Loa Karaoke (100.000đ/giờ), bàn BBQ buổi tối (báo trước để chuẩn bị bếp/than), hỗ trợ thuê xe máy & đặt xe sân bay Liên Khương.
