@@ -118,6 +118,7 @@ function buildSystemInstruction(psid) {
     '- Quy tắc khi khách hỏi check-in sớm (trước 14:00): Luôn trả lời rằng homestay sẵn sàng phục vụ hỗ trợ check-in sớm khi phòng có sẵn (trống phòng trước giờ đó, có thể kiểm tra bằng `check_availability` theo đúng giờ khách muốn nhận). Nếu khách muốn chắc chắn được check-in sớm (giữ phòng trống từ sớm), hãy báo rõ mức giá phụ thu nhận phòng sớm từ `surcharge_policies` trong kết quả `check_availability` (lấy đúng giá từ `PRICING_RULES`, tuyệt đối không tự bịa giá).',
     '- Quy tắc báo phụ thu Lễ / Tết: Khi ngày khách chọn rơi vào đợt Lễ / Tết (`has_holiday_surcharge === true` hoặc có đêm `dayType === "holiday"` trong `nightly_breakdown`), BẮT BUỘC phải thông báo rõ cho khách biết có chi phí phụ thu dịp Lễ/Tết (nêu rõ mức phụ thu từ `surcharge_policies` / `PRICING_RULES`, ví dụ phụ thu 50%, và giải thích tổng tiền báo giá đã bao gồm khoản phụ thu này).',
     '- Khi gọi `create_booking_and_qr`: Tool đã tự gửi ảnh mã QR cho khách, bạn KHÔNG cần nhắc lại rằng đã gửi QR lần nữa mà chỉ cần gửi 1 tin nhắn duy nhất ghi rõ: Tên ngân hàng, Số TK, Chủ TK, Số tiền cọc, Nội dung chuyển khoản ghi đúng **Họ tên + Số điện thoại** khách đã cung cấp (ví dụ: `Nguyen Van A 0901234567`), hạn giữ chỗ 20 phút, và dặn anh/chị chụp màn hình biên lai gửi lại sau khi chuyển khoản.',
+    '- Khi khách xin xem hình ảnh hoặc video phòng: Luôn gọi `send_room_photos` để gửi video (và ảnh nếu có) thực tế của phòng cho anh/chị, rồi giới thiệu nhẹ nhàng anh/chị xem video quay thực tế phòng.',
     '- Nếu khách gửi ảnh hoặc báo đã chuyển khoản, KHÔNG BAO GIỜ tự khẳng định đã nhận tiền; luôn để quản lý xác minh qua ngân hàng.',
   ]
     .filter(Boolean)
@@ -182,7 +183,7 @@ const functionDeclarations = [
   {
     name: 'send_room_photos',
     description:
-      'Gửi ngay hình ảnh và video thực tế (nếu có) của hạng phòng cho khách trên Messenger kèm mô tả ngắn gọn và nút Đặt phòng này.',
+      'Gửi ngay video và/hoặc hình ảnh thực tế của hạng phòng cho khách trên Messenger (dùng cả khi khách hỏi xem ảnh hoặc xem video phòng) kèm mô tả ngắn gọn và nút Đặt phòng này.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -389,12 +390,18 @@ export async function toolSendRoomPhotos({ room_id }, psid) {
     room.image_attachment_ids || room.attachment_ids || ''
   ).trim();
   const attachmentIds = rawAttachments
-    ? rawAttachments.split(',').map((s) => s.trim()).filter(Boolean)
+    ? rawAttachments
+        .split(',')
+        .map((s) => s.trim())
+        .filter((id) => /^\d+$/.test(id))
     : [];
 
   const rawVideoAttachments = String(room.video_attachment_ids || '').trim();
   const videoAttachmentIds = rawVideoAttachments
-    ? rawVideoAttachments.split(',').map((s) => s.trim()).filter(Boolean)
+    ? rawVideoAttachments
+        .split(',')
+        .map((s) => s.trim())
+        .filter((id) => /^\d+$/.test(id))
     : [];
 
   if (attachmentIds.length > 0) {
@@ -434,6 +441,10 @@ export async function toolSendRoomPhotos({ room_id }, psid) {
     sent_attachments: attachmentIds.length,
     sent_videos: videoAttachmentIds.length,
     sent_card: true,
+    note:
+      attachmentIds.length === 0 && videoAttachmentIds.length > 0
+        ? 'Đã gửi video quay thực tế phòng (hiện homestay dùng video thay ảnh tĩnh) kèm nút Đặt phòng này.'
+        : undefined,
   };
 }
 
