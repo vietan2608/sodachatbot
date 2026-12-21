@@ -257,7 +257,10 @@ async function telegramWebhookHandler(req, res) {
         confirm: async ({ payload: bookingId, callbackQuery: cq }) => {
           const cleanId = String(bookingId).trim();
           return withRoomLock(`BOOKING_${cleanId}`, async () => {
-            const bookings = await getBookings();
+            const [bookings, rooms] = await Promise.all([
+              getBookings(),
+              getRooms().catch(() => []),
+            ]);
             const existing = bookings.find(
               (b) => String(b.booking_id || '').trim() === cleanId
             );
@@ -301,9 +304,13 @@ async function telegramWebhookHandler(req, res) {
             );
 
             if (updated.psid) {
+              const roomName =
+                rooms.find(
+                  (r) => String(r.room_id || '').trim() === String(updated.room_id || '').trim()
+                )?.room_name || 'homestay';
               await sendText(
                 updated.psid,
-                `Dạ homestay đã nhận được tiền cọc cho mã đơn ${cleanId} và giữ phòng thành công rồi ạ (Phòng ${updated.room_id} - Căn ${updated.unit_no}, nhận phòng ${updated.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
+                `Dạ homestay đã nhận được tiền cọc cho mã đơn ${cleanId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${updated.unit_no}, nhận phòng ${updated.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
               );
             }
             return { text: `Đã chốt đơn ${cleanId} trên Google Sheets` };
@@ -563,9 +570,14 @@ async function processSepayWebhook(payload) {
       });
 
       if (booking.psid) {
+        const rooms = await getRooms().catch(() => []);
+        const roomName =
+          rooms.find(
+            (r) => String(r.room_id || '').trim() === String(booking.room_id || '').trim()
+          )?.room_name || 'homestay';
         await sendText(
           booking.psid,
-          `Dạ homestay đã tự động nhận được tiền cọc ${transferAmount.toLocaleString('vi-VN')}đ cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (Phòng ${booking.room_id} - Căn ${booking.unit_no}, nhận phòng ${booking.check_in}). Hẹn gặp bạn tại Đà Lạt nhé!`
+          `Dạ homestay đã tự động nhận được tiền cọc ${transferAmount.toLocaleString('vi-VN')}đ cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${booking.unit_no}, nhận phòng ${booking.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
         ).catch((err) => {
           console.warn('[SePay] Messenger notify failed:', err.message);
         });
