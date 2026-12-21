@@ -113,6 +113,12 @@ function buildSystemInstruction(psid) {
     '- Khi khách hỏi phòng cho N người (kể cả khi khách chưa nói ngày hoặc giờ check-in/check-out): KHÔNG hỏi vặn lại giờ check-in mới chịu kiểm tra. Hãy tự dùng giờ tiêu chuẩn (nhận 14:00 - trả 12:00, nếu chưa có ngày thì kiểm tra hôm nay -> ngày mai) để gọi `check_availability` và BÁO NGAY các hạng phòng trống phù hợp + giá tham khảo cho anh/chị trước; sau đó mới mời anh/chị xác nhận lại ngày/giờ dự kiến nếu muốn giữ phòng.',
     '- Khi khách muốn xem phòng hoặc đặt phòng, hãy gọi `check_availability` trước, không bao giờ tự bịa giá hoặc tình trạng phòng.',
     '- Quy tắc báo tình trạng phòng (TUYỆT ĐỐI KHÔNG MÂU THUẪN): Chỉ khi `available_count === 0` mới được báo hết phòng. Nếu `available_count > 0`, luôn liệt kê rõ các phòng trong `available_rooms` và giá cụ thể; KHÔNG được nói là kẹt phòng hay hết phòng.',
+    '- Quy tắc khi khách hỏi cho đoàn từ 3 người trở lên: Nếu còn đủ cả hạng phòng đơn và hạng phòng đôi, hãy gợi ý cho anh/chị lựa chọn CẢ hạng phòng đơn (kèm thông tin lót thêm nệm / phụ thu nếu phù hợp) VÀ hạng phòng đôi. Nếu hạng phòng đôi (`DOI-3NG`, `DOI-4NG`) đã hết (`sold_out_double_rooms` có phần tử hoặc không còn phòng đôi trong `available_rooms`), PHẢI báo ngay cho anh/chị là đã hết phòng đôi rồi mới tư vấn phương án phòng đơn.',
+    '- Quy tắc tư vấn nệm & ở thêm người (PHẢI TUÂN THỦ CHÍNH XÁC):',
+    '  + Tất cả hạng phòng đơn (`DON-TC`, `DON-VD`, `DON-LUX`) đều dùng nệm 1m6. Nếu anh/chị hỏi phòng đơn ở 3 người: báo rõ có phụ thu thêm người (`EXTRA_GUEST` trong `surcharge_policies`) kèm nhắn nhủ khéo léo là giường 1m6 hơi chật cho 3 người lớn, còn 2 người lớn + 1 trẻ em vẫn thoải mái.',
+    '  + `DON-LUX`: có thể lót thêm 1 nệm 1m2 ở dưới sàn nếu khách muốn ở thêm người, ở tối đa 4 người lớn (có phụ thu 2 người lớn ở thêm).',
+    '  + `DOI-3NG`: có thể lót thêm 1 nệm 1m2 nên ở tối đa 5 người lớn (có phụ thu 2 người lớn ở thêm).',
+    '  + `DON-TC`, `DON-VD`, `DOI-4NG`: KHÔNG thể lót thêm nệm.',
     '- Nếu đoàn đông người (vượt quá sức chứa 1 phòng đơn lẻ) nhưng homestay vẫn còn nhiều phòng trống cộng lại đủ chỗ (`can_combine_rooms === true`), hãy chủ động tư vấn phương án đặt nhiều phòng riêng biệt cho đủ số khách (tuyệt đối KHÔNG nói "ghép 2 phòng đơn thành 1 phòng đôi" vì các phòng đơn là phòng riêng biệt).',
     '- Quy tắc khi khách hỏi hạng phòng đôi (`DOI-3NG`, `DOI-4NG` hoặc phòng đôi nói chung) mà hạng phòng đôi đó đã hết: Phải thông báo rõ là hạng phòng đôi đó đã hết, tuyệt đối KHÔNG nói có thể ghép 2 phòng đơn lại thành 1 phòng đôi; thay vào đó hãy hỏi lại anh/chị xem có thể chọn **2 phòng thuộc hạng phòng đơn** riêng biệt (nếu các hạng phòng đơn `DON-TC`, `DON-VD`, `DON-LUX` còn trống từ 2 phòng trở lên) không, kèm giá từng phòng để anh/chị cân nhắc.',
     '- TUYỆT ĐỐI KHÔNG BAO GIỜ hỏi khách "có cần tìm chỗ lưu trú khác không" hoặc gợi ý khách sang chỗ ở khác. Nếu thực sự hết phòng ngày đó, hãy gợi ý khách đổi ngày lân cận hoặc liên hệ lễ tân hỗ trợ.',
@@ -250,6 +256,43 @@ const functionDeclarations = [
 // TOOL IMPLEMENTATIONS
 // ============================================================================
 
+const ROOM_MATTRESS_POLICIES = {
+  'DON-TC': {
+    mattress: '1m6',
+    can_add_extra_mattress: false,
+    max_adults_with_extra_mattress: 2,
+    policy_note:
+      'Nệm 1m6, KHÔNG thể lót thêm nệm. Nếu ở 3 người có phụ thu thêm người; giường 1m6 hơi chật cho 3 người lớn (2 người lớn + 1 trẻ em vẫn thoải mái).',
+  },
+  'DON-VD': {
+    mattress: '1m6',
+    can_add_extra_mattress: false,
+    max_adults_with_extra_mattress: 2,
+    policy_note:
+      'Nệm 1m6, KHÔNG thể lót thêm nệm. Nếu ở 3 người có phụ thu thêm người; giường 1m6 hơi chật cho 3 người lớn (2 người lớn + 1 trẻ em vẫn thoải mái).',
+  },
+  'DON-LUX': {
+    mattress: '1m6',
+    can_add_extra_mattress: true,
+    max_adults_with_extra_mattress: 4,
+    policy_note:
+      'Nệm 1m6; có thể lót thêm 1 nệm 1m2 ở dưới sàn, ở tối đa 4 người lớn (có phụ thu tối đa 2 người lớn ở thêm).',
+  },
+  'DOI-3NG': {
+    mattress: '2 nệm 1m2 ghép 2m4',
+    can_add_extra_mattress: true,
+    max_adults_with_extra_mattress: 5,
+    policy_note:
+      'Có thể lót thêm 1 nệm 1m2 nên ở tối đa 5 người lớn (có phụ thu 2 người lớn ở thêm).',
+  },
+  'DOI-4NG': {
+    mattress: '2 nệm 1m8 ghép 3m6',
+    can_add_extra_mattress: false,
+    max_adults_with_extra_mattress: 5,
+    policy_note: 'KHÔNG thể lót thêm nệm.',
+  },
+};
+
 export async function toolCheckAvailability({ check_in, check_out, guests, room_id }) {
   const guestCount = Number(guests) > 0 ? Number(guests) : 1;
   const [rooms, bookings, pricingRules] = await Promise.all([
@@ -316,11 +359,15 @@ export async function toolCheckAvailability({ check_in, check_out, guests, room_
         .filter((n) => n.dayType === 'holiday')
         .map((n) => n.date);
 
+      const roomIdKey = String(room.room_id).trim();
+      const mattressPolicy = ROOM_MATTRESS_POLICIES[roomIdKey] || null;
+
       availableRooms.push({
         room_id: room.room_id,
         room_name: room.room_name || room.room_id,
         max_guests: maxGuests || null,
         fits_single_room: fitsSingleRoom,
+        ...(mattressPolicy ? { mattress_policy: mattressPolicy } : {}),
         available_units_count: unitCount,
         available_units: availability.availableUnits,
         nights: pricing.nights,
@@ -354,12 +401,21 @@ export async function toolCheckAvailability({ check_in, check_out, guests, room_
       note: r.note || '',
     }));
 
+  const availableDoubleRooms = availableRooms.filter((r) =>
+    String(r.room_id || '').toUpperCase().startsWith('DOI-')
+  );
+  const soldOutDoubleRooms = unavailableRooms.filter((r) =>
+    String(r.room_id || '').toUpperCase().startsWith('DOI-')
+  );
+
   if (availableRooms.length > 0) {
     return {
       check_in,
       check_out,
       guests: guestCount,
       available_count: availableRooms.length,
+      double_rooms_available: availableDoubleRooms.length > 0,
+      sold_out_double_rooms: soldOutDoubleRooms,
       total_available_capacity: totalAvailableCapacity,
       can_combine_rooms: totalAvailableCapacity >= guestCount,
       ...(requestedRoomFallback ? { note: `Không có mã phòng "${room_id}", đang hiển thị toàn bộ các hạng phòng còn trống.` } : {}),
