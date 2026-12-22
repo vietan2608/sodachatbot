@@ -101,7 +101,7 @@ export async function runHoldCleanupOnce() {
       if (psid && isWithin24HourWindow(booking, customer, currentNowMs)) {
         await sendText(
           psid,
-          `Dạ mã đơn giữ chỗ ${booking.booking_id} của mình đã quá hạn 20 phút nên hệ thống tự động nhả phòng rồi ạ. Nếu mình vẫn muốn đặt phòng, bạn nhắn lại giúp em để em kiểm tra và giữ lại cho mình nhé!`
+          `Dạ mã đơn giữ chỗ ${booking.booking_id} của anh/chị đã quá hạn 30 phút nên hệ thống tự động nhả phòng rồi ạ. Nếu anh/chị vẫn muốn đặt phòng thì nhắn lại giúp em để em kiểm tra và giữ lại nhé ạ!`
         ).catch((err) => {
           console.warn(`[Cleanup] Messenger notify failed for ${psid}:`, err.message);
         });

@@ -253,7 +253,7 @@ export async function createBookingWithLock({
   guestPhone = '',
   guestsCount = 1,
   status = 'HOLD',
-  holdMinutes = Number(process.env.HOLD_EXPIRES_MINUTES || 20),
+  holdMinutes = Number(process.env.HOLD_EXPIRES_MINUTES || 30),
   cleaningBufferHrs,
   notes = '',
 }) {

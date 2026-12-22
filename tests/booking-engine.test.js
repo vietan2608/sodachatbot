@@ -1413,6 +1413,8 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(Number(bookingRes.nights), 2);
     assert.equal(Number(bookingRes.total_price), 1200000);
     assert.equal(Number(bookingRes.deposit_amount), 600000);
+    assert.equal(bookingRes.hold_expires_at, '2026-12-22 21:56:00');
+    assert.ok(bookingRes.instruction_note.includes('30 phút'));
 
     // 4. toolSendRoomPhotos skips carousel card when video was sent
     const photoRes = await toolSendRoomPhotos({ room_id: 'DON-VD' }, 'psid_next_year');

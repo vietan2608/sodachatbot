@@ -9,7 +9,7 @@
 - Nhận phòng tiêu chuẩn: 14:00 | Trả phòng tiêu chuẩn: 12:00.
 - Nhận phòng sớm (trước 14:00) / trả phòng muộn (sau 12:00): Hỗ trợ tùy tình trạng phòng trống; các mốc giờ và mức phụ thu nhận sớm / trả trễ được tính theo **% giá đêm** quy định trong bảng `PRICING_RULES` (luôn gọi `check_availability` để kiểm tra phòng trống và báo đúng % phụ thu theo khung giờ).
 - Chính sách trẻ em: Trẻ dưới 11 tuổi được tính là trẻ em (miễn phí ngủ chung giường có sẵn với gia đình); **từ 11 tuổi trở lên được tính như 1 người lớn** khi tính sức chứa phòng và phụ thu thêm người.
-- Đặt cọc: 50% tổng tiền phòng để giữ chỗ chính thức. Phần còn lại thanh toán khi nhận phòng.
+- Đặt cọc: 50% tổng tiền phòng để giữ chỗ chính thức (thời gian giữ chỗ chờ chuyển cọc: 30 phút). Phần còn lại thanh toán khi nhận phòng.
 - Chính sách đổi/hủy: Báo trước 7 ngày được bảo lưu cọc 1 lần trong 60 ngày; báo sát ngày không hoàn cọc.
 - Tiện ích: Wifi, nước nóng, máy sấy tóc, Smart TV, Loa Karaoke (100.000đ/giờ), khu vực BBQ buổi tối, hỗ trợ thuê xe máy & đặt xe sân bay Liên Khương.
 - Chính sách BBQ: Homestay **chỉ hỗ trợ cho mượn bếp nướng** (khách báo trước để chuẩn bị bếp); **than nướng và đồ ăn, thức uống khách hàng tự túc** (homestay không nhận đặt tiệc/đồ ăn hay đầu bếp).
