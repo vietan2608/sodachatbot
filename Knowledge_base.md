@@ -23,6 +23,7 @@
   - Ban công: Homestay có hành lang chung khá thoáng mát.
   - Máy lạnh: Đà Lạt không khí mát mẻ nên phòng không trang bị máy lạnh.
   - Thang máy / leo cầu thang: Homestay có thang máy tiện lợi, không cần leo thang bộ.
+  - Cảnh quan & sân thượng: Homestay có không gian sân thượng, khu vực chung và cảnh quan thoáng đãng (khi khách muốn xem hình ảnh/video cảnh quan hoặc sân thượng của home, gọi `send_room_photos` với mã `CANH-QUAN`).
 - Dịch vụ giặt sấy: Có dịch vụ giặt sấy với giá 25.000đ/kg.
 - Thuê loa kéo Karaoke: Có dịch vụ cho thuê loa kéo Karaoke với giá 100.000đ/giờ.
 - Quy định kích thước nệm, lót thêm nệm & phụ thu ở thêm:

@@ -9,6 +9,7 @@ import {
   validateCustomerInfo,
   getRoomGuestLimits,
   resolveRoomBufferHrs,
+  isBookableRoom,
 } from '../utils/availability.js';
 import { nowMs, formatVnDateTime } from '../utils/clock.js';
 
@@ -319,6 +320,14 @@ export async function createBookingWithLock({
         success: false,
         reason: 'ROOM_NOT_FOUND',
         message: `Không tìm thấy hạng phòng: ${roomId}`,
+      };
+    }
+
+    if (!isBookableRoom(room)) {
+      return {
+        success: false,
+        reason: 'ROOM_NOT_BOOKABLE',
+        message: `Mục ${room.room_name || roomId} là thư viện hình ảnh cảnh quan, không phải hạng phòng đặt lưu trú.`,
       };
     }
 

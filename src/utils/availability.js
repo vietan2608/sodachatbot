@@ -545,12 +545,57 @@ const SINGLE_CATEGORY_QUERIES = new Set([
   'hang phong don',
 ]);
 
+export const GALLERY_MEDIA_IDS = new Set([
+  'CANH-QUAN',
+  'SAN-THUONG',
+  'KHU-CHUNG',
+  'SAN-VUON',
+  'KHU-BBQ',
+]);
+
+/**
+ * Return true when a row in ROOMS represents a non-bookable gallery/common-area media entry
+ * (e.g., CANH-QUAN, SAN-THUONG, GALLERY-*, MEDIA-*, or total_units <= 0).
+ */
+export function isGalleryMediaItem(room) {
+  if (!room) return false;
+  const idUpper = String(room.room_id || '').trim().toUpperCase();
+  if (
+    GALLERY_MEDIA_IDS.has(idUpper) ||
+    idUpper.startsWith('GALLERY-') ||
+    idUpper.startsWith('MEDIA-')
+  ) {
+    return true;
+  }
+  const rawUnits = room.total_units;
+  if (rawUnits !== undefined && rawUnits !== null && String(rawUnits).trim() !== '') {
+    const parsedUnits = Number(rawUnits);
+    if (Number.isFinite(parsedUnits) && parsedUnits <= 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Return true when a row in ROOMS is an active, bookable accommodation room.
+ */
+export function isBookableRoom(room) {
+  if (!room?.room_id) return false;
+  if (isGalleryMediaItem(room)) return false;
+  return (
+    room.is_active === undefined ||
+    room.is_active === '' ||
+    String(room.is_active).trim().toUpperCase() === 'TRUE'
+  );
+}
+
 /**
  * Match a room_id / room_name / category query against the ROOMS list.
  * Handles Vietnamese accents, "Phòng đôi" <-> "double", and common typos ("Doulbe").
  */
 export function matchTargetRooms(rooms = [], roomQuery = '') {
-  const list = Array.isArray(rooms) ? rooms : [];
+  const list = (Array.isArray(rooms) ? rooms : []).filter(isBookableRoom);
   if (!roomQuery || !String(roomQuery).trim()) {
     return {
       matchedRooms: list,
@@ -662,14 +707,7 @@ export function evaluateStayAvailability({
   const neededRooms = Number(roomsNeeded) > 0 ? Math.floor(Number(roomsNeeded)) : 1;
   const useExtraMattress = Boolean(allowExtraMattress);
 
-  const activeRooms = (rooms || []).filter((room) => {
-    if (!room?.room_id) return false;
-    return (
-      room.is_active === undefined ||
-      room.is_active === '' ||
-      String(room.is_active).trim().toUpperCase() === 'TRUE'
-    );
-  });
+  const activeRooms = (rooms || []).filter(isBookableRoom);
 
   const inParts = getVnDateParts(reqInMs);
   const outParts = getVnDateParts(reqOutMs);

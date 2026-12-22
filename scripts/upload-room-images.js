@@ -1,6 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import 'dotenv/config';
+import {
+  readTab,
+  updateTabRowByIndex,
+  appendTabRow,
+  SHEET_TABS,
+} from '../src/services/sheets.js';
+import { isGalleryMediaItem } from '../src/utils/availability.js';
 
 const GRAPH_API_VERSION = 'v27.0';
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
@@ -74,6 +81,64 @@ async function uploadReusableMedia(pageId, accessToken, filePath) {
   return { mediaType, attachmentId: data.attachment_id };
 }
 
+function parseSyncSheetArg() {
+  return process.argv.includes('--sync-sheet');
+}
+
+function getDefaultGalleryName(roomId) {
+  const upper = String(roomId || '').trim().toUpperCase();
+  if (upper === 'SAN-THUONG') return 'Sân thượng SODA HOUSE';
+  if (upper === 'SAN-VUON') return 'Sân vườn SODA HOUSE';
+  if (upper === 'KHU-BBQ') return 'Khu BBQ SODA HOUSE';
+  if (upper === 'KHU-CHUNG') return 'Khu vực chung SODA HOUSE';
+  return 'Cảnh quan & Sân thượng';
+}
+
+async function syncUploadedMediaToSheet(summary) {
+  const { headers, rows } = await readTab(SHEET_TABS.ROOMS);
+  if (headers.length === 0) {
+    throw new Error('Tab ROOMS không có dòng tiêu đề.');
+  }
+
+  for (const [roomId, ids] of Object.entries(summary)) {
+    const hasImages = ids.image.length > 0;
+    const hasVideos = ids.video.length > 0;
+    if (!hasImages && !hasVideos) continue;
+
+    const existing = rows.find(
+      (r) => String(r.room_id || '').trim().toUpperCase() === String(roomId).trim().toUpperCase()
+    );
+
+    if (existing) {
+      const updated = { ...existing };
+      if (hasImages) updated.image_attachment_ids = ids.image.join(',');
+      if (hasVideos) updated.video_attachment_ids = ids.video.join(',');
+      await updateTabRowByIndex(SHEET_TABS.ROOMS, existing._rowIndex, headers, updated);
+      console.log(`  ✔ Đã cập nhật dòng "${existing.room_id}" (hàng ${existing._rowIndex}) trên tab ROOMS.`);
+    } else if (isGalleryMediaItem({ room_id: roomId })) {
+      const newRow = {
+        room_id: roomId,
+        room_name: getDefaultGalleryName(roomId),
+        max_guests: '0',
+        total_units: '0',
+        price_weekday: '0',
+        price_weekend: '0',
+        deposit_pct: '0',
+        cleaning_buffer_hrs: '0',
+        image_attachment_ids: ids.image.join(','),
+        description: 'Hình ảnh cảnh quan & sân thượng SODA HOUSE (không tính là phòng đặt)',
+        video_attachment_ids: ids.video.join(','),
+      };
+      await appendTabRow(SHEET_TABS.ROOMS, newRow);
+      console.log(`  ✔ Đã tự tạo dòng mới "${roomId}" trên tab ROOMS (total_units=0).`);
+    } else {
+      console.log(
+        `  ⚠ Chưa thấy dòng "${roomId}" trong tab ROOMS. Hãy tự thêm dòng hoặc dán ID thủ công.`
+      );
+    }
+  }
+}
+
 async function main() {
   const pageId = process.env.FB_PAGE_ID;
   const accessToken = process.env.FB_PAGE_ACCESS_TOKEN;
@@ -85,6 +150,7 @@ async function main() {
 
   const rootDir = path.resolve(process.cwd(), 'room_images');
   const roomFilter = parseRoomFilterArg();
+  const shouldSyncSheet = parseSyncSheetArg();
 
   let entries;
   try {
@@ -149,6 +215,15 @@ async function main() {
     if (ids.video.length > 0) {
       console.log(`  video_attachment_ids: ${ids.video.join(',')}`);
     }
+  }
+
+  if (shouldSyncSheet) {
+    console.log('\n=== ĐANG ĐỒNG BỘ LÊN GOOGLE SHEETS (tab ROOMS) ===');
+    await syncUploadedMediaToSheet(summary);
+  } else {
+    console.log(
+      '\n💡 Mẹo: Thêm cờ --sync-sheet để tự động tạo/cập nhật mã media vào tab ROOMS trên Google Sheets.'
+    );
   }
 }
 

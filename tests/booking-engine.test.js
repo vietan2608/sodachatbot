@@ -1448,4 +1448,108 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       resetReceiptClassifier();
     }
   });
+
+  it('TC37: gallery media item CANH-QUAN is excluded from availability/bookings and sends gallery images safely', async () => {
+    const sb = createHomestaySandbox({
+      now: '2026-12-22 21:26:00',
+      rooms: [
+        {
+          room_id: 'DON-TC',
+          room_name: 'Phòng Tiêu Chuẩn',
+          max_guests: '2',
+          total_units: '2',
+          price_weekday: '450.000 ₫',
+          price_weekend: '450.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          video_attachment_ids: '123456',
+        },
+        {
+          room_id: 'CANH-QUAN',
+          room_name: 'Cảnh quan & Sân thượng',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0',
+          price_weekend: '0',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '111222333,444555666',
+        },
+      ],
+    });
+    activeSandbox = sb;
+
+    // 1. Excluded from availability & capacity
+    const avail = await toolCheckAvailability({
+      check_in: '2026-12-24 14:00',
+      check_out: '2026-12-25 12:00',
+      guests: 2,
+    });
+    assert.equal(avail.available_count, 1);
+    assert.equal(avail.total_available_capacity, 4);
+    assert.ok(!avail.available_rooms.some((r) => r.room_id === 'CANH-QUAN'));
+    assert.ok(!(avail.unavailable_rooms || []).some((r) => r.room_id === 'CANH-QUAN'));
+
+    // 2. Rejected from booking
+    const bookRes = await toolCreateBookingAndQr({
+      psid: 'psid_gallery_book',
+      customer_name: 'Nguyen Van A',
+      phone: '0901234567',
+      room_id: 'CANH-QUAN',
+      check_in: '2026-12-24 14:00',
+      check_out: '2026-12-25 12:00',
+      guests: 2,
+    });
+    assert.equal(bookRes.success, false);
+    assert.equal(bookRes.reason, 'ROOM_NOT_BOOKABLE');
+
+    // 3. Sends 2 images for CANH-QUAN and SAN-THUONG fallback (no carousel card)
+    const galRes = await toolSendRoomPhotos({ room_id: 'CANH-QUAN' }, 'psid_gallery_1');
+    assert.equal(galRes.success, true);
+    assert.equal(galRes.is_gallery, true);
+    assert.equal(galRes.sent_attachments, 2);
+    assert.equal(galRes.sent_card, false);
+    assert.ok(galRes.instruction_note.includes('CANH-QUAN'));
+
+    const aliasRes = await toolSendRoomPhotos({ room_id: 'SAN-THUONG' }, 'psid_gallery_2');
+    assert.equal(aliasRes.success, true);
+    assert.equal(aliasRes.is_gallery, true);
+    assert.equal(aliasRes.room_id, 'CANH-QUAN');
+    assert.equal(aliasRes.sent_attachments, 2);
+    assert.equal(aliasRes.sent_card, false);
+
+    // 4. When CANH-QUAN has no media yet, returns no_media_yet without sending a booking card
+    const sbEmpty = createHomestaySandbox({
+      now: '2026-12-22 21:26:00',
+      rooms: [
+        {
+          room_id: 'DON-TC',
+          room_name: 'Phòng Tiêu Chuẩn',
+          max_guests: '2',
+          total_units: '1',
+          price_weekday: '450.000 ₫',
+          price_weekend: '450.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+        },
+        {
+          room_id: 'CANH-QUAN',
+          room_name: 'Cảnh quan & Sân thượng',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0',
+          price_weekend: '0',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+        },
+      ],
+    });
+    activeSandbox = sbEmpty;
+    const emptyRes = await toolSendRoomPhotos({ room_id: 'CANH-QUAN' }, 'psid_gallery_empty');
+    assert.equal(emptyRes.success, false);
+    assert.equal(emptyRes.is_gallery, true);
+    assert.equal(emptyRes.no_media_yet, true);
+    assert.equal(emptyRes.sent_card, false);
+    assert.equal(sbEmpty.getMessengerTexts('psid_gallery_empty').length, 0);
+  });
 });
