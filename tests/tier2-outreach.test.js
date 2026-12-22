@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
@@ -16,6 +19,7 @@ import {
   processMessengerWebhook,
 } from '../src/server.js';
 import {
+  DEFAULT_TIER2_DM_MESSAGE,
   classifyCommentTier,
   extractCommentEventsFromWebhook,
 } from '../src/utils/tier2-classifier.js';
@@ -378,4 +382,16 @@ test('handleCommentWebhookChanges sends 1 Private Reply per Tier 2 comment and s
     if (prevAuto === undefined) delete process.env.AUTO_TIER2_COMMENT_DM;
     else process.env.AUTO_TIER2_COMMENT_DM = prevAuto;
   }
+});
+
+test('DEFAULT_TIER2_DM_MESSAGE uses em/anh-chi voice and .env.example has no leaked secrets', () => {
+  assert.match(DEFAULT_TIER2_DM_MESSAGE, /anh\/chị/i);
+  assert.match(DEFAULT_TIER2_DM_MESSAGE, /\bem\b/i);
+
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const envExample = fs.readFileSync(path.join(rootDir, '.env.example'), 'utf8');
+  assert.equal(envExample.includes('7ADD40B8C97226B27514E7BA26F03984D1639DE478B352AC6DBFEDF8FC7C874F'), false);
+  assert.equal(envExample.includes('9069066862:'), false);
+  assert.equal(envExample.includes('0927156102'), false);
+  assert.equal(envExample.includes('-5307366345'), false);
 });

@@ -8,9 +8,9 @@
 
 import 'dotenv/config';
 import { sendPrivateReplyByCommentId } from '../src/services/messenger.js';
+import { DEFAULT_TIER2_DM_MESSAGE } from '../src/utils/tier2-classifier.js';
 
-const DEFAULT_OUTREACH_MESSAGE =
-  'Dạ chào bạn 🤍 Tụi mình là SODA HOUSE Đà Lạt, thấy bạn đang quan tâm phòng/giá từ bài viết nên tụi mình chủ động nhắn tin hỗ trợ liền ạ. Bạn cho tụi mình xin ngày nhận - trả phòng và số lượng người để tụi mình kiểm tra phòng trống & báo giá chính xác ngay cho bạn nhé (hoặc gọi/Zalo quản lý 0583324447 ạ)!';
+const DEFAULT_OUTREACH_MESSAGE = DEFAULT_TIER2_DM_MESSAGE;
 
 const TIKTOK_REPLY_SUGGESTION =
   'Dạ để tụi mình kiểm tra phòng trống và báo giá chính xác theo ngày đi, bạn gọi/nhắn Zalo hotline quản lý 0583324447 hoặc nhắn tin qua Fanpage Facebook (Soda House Đà Lạt) / Instagram @sodahouse_dalat giúp tụi mình nha 🤍';

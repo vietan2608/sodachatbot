@@ -56,6 +56,17 @@ const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const DEFAULT_IG_USER_ID = '17841444851604259';
 
+function isProdEnv() {
+  return String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+}
+
+function getManagerChatId() {
+  return (
+    String(process.env.TELEGRAM_MANAGER_CHAT_ID || process.env.TELEGRAM_ADMIN_CHAT_ID || '').trim() ||
+    (isProdEnv() ? '' : 'LOCAL_TEST_CHAT')
+  );
+}
+
 // Capture rawBody for Meta X-Hub-Signature-256 verification
 app.use(
   express.json({
@@ -67,7 +78,13 @@ app.use(
 
 function verifyMetaSignature(req) {
   const appSecret = process.env.FB_APP_SECRET;
-  if (!appSecret) return true; // Skip if not configured in local dev
+  if (!appSecret) {
+    if (isProdEnv()) {
+      console.error('[Webhook] Missing FB_APP_SECRET in production — failing closed');
+      return false;
+    }
+    return true; // Skip if not configured in local dev
+  }
 
   const signature = req.get('X-Hub-Signature-256');
   if (!signature || !req.rawBody) return false;
@@ -140,7 +157,13 @@ app.post('/webhook', (req, res) => {
 
 function verifyTelegramSecret(req) {
   const secret = process.env.TELEGRAM_WEBHOOK_SECRET;
-  if (!secret) return true; // Skip if not configured in local dev
+  if (!secret) {
+    if (isProdEnv()) {
+      console.error('[Telegram] Missing TELEGRAM_WEBHOOK_SECRET in production — failing closed');
+      return false;
+    }
+    return true; // Skip if not configured in local dev
+  }
 
   const headerToken = req.get('X-Telegram-Bot-Api-Secret-Token');
   if (!headerToken) return false;
@@ -537,7 +560,13 @@ app.post('/internal/tier2-outreach', async (req, res) => {
 
 function verifySepayApiKey(req) {
   const apiKey = process.env.SEPAY_API_KEY;
-  if (!apiKey) return true; // Skip if not configured in local dev
+  if (!apiKey) {
+    if (isProdEnv()) {
+      console.error('[SePay] Missing SEPAY_API_KEY in production — failing closed');
+      return false;
+    }
+    return true; // Skip if not configured in local dev
+  }
 
   const authHeader = String(req.get('Authorization') || '').trim();
   const match = authHeader.match(/^Apikey\s+(.+)$/i);
@@ -591,10 +620,7 @@ async function processSepayWebhook(payload) {
       return { duplicate: true };
     }
 
-    const managerChatId =
-      process.env.TELEGRAM_MANAGER_CHAT_ID ||
-      process.env.TELEGRAM_ADMIN_CHAT_ID ||
-      '-5307366345';
+    const managerChatId = getManagerChatId();
 
     // Chỉ xử lý giao dịch tiền vào
     if (transferType !== 'in') {
@@ -827,10 +853,7 @@ async function handleCommentWebhookChanges(body) {
     pageId: process.env.FB_PAGE_ID || '',
     igUserId: process.env.IG_USER_ID || DEFAULT_IG_USER_ID,
   });
-  const managerChatId =
-    process.env.TELEGRAM_MANAGER_CHAT_ID ||
-    process.env.TELEGRAM_ADMIN_CHAT_ID ||
-    '-5307366345';
+  const managerChatId = getManagerChatId();
 
   let sent = 0;
   let tier3 = 0;
@@ -841,7 +864,7 @@ async function handleCommentWebhookChanges(body) {
 
     if (tier === 'tier3') {
       tier3 += 1;
-      if (process.env.TELEGRAM_BOT_TOKEN) {
+      if (process.env.TELEGRAM_BOT_TOKEN && managerChatId) {
         await sendTelegramMessage(
           managerChatId,
           [
@@ -872,7 +895,7 @@ async function handleCommentWebhookChanges(body) {
       });
       sent += 1;
 
-      if (process.env.TELEGRAM_BOT_TOKEN) {
+      if (process.env.TELEGRAM_BOT_TOKEN && managerChatId) {
         await sendTelegramMessage(
           managerChatId,
           [

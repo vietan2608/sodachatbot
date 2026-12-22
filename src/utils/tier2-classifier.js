@@ -6,7 +6,7 @@
  */
 
 export const DEFAULT_TIER2_DM_MESSAGE =
-  'Dạ chào bạn 🤍 Tụi mình là SODA HOUSE Đà Lạt, thấy bạn đang quan tâm phòng/giá từ bài viết nên tụi mình chủ động nhắn tin hỗ trợ liền ạ. Bạn cho tụi mình xin ngày nhận - trả phòng và số lượng người để tụi mình kiểm tra phòng trống & báo giá chính xác ngay cho bạn nhé (hoặc gọi/Zalo quản lý 0583324447 ạ)!';
+  'Dạ chào anh/chị 🤍 Em là lễ tân SODA HOUSE Đà Lạt, thấy anh/chị đang quan tâm phòng/giá từ bài viết nên em chủ động nhắn tin hỗ trợ liền ạ. Anh/chị cho em xin ngày nhận - trả phòng và số lượng người để em kiểm tra phòng trống & báo giá chính xác ngay cho mình nhé (hoặc gọi/Zalo quản lý 0583324447 ạ)!';
 
 const TIER3_PATTERNS = [
   // Prompt injection / security probes
