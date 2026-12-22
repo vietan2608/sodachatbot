@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
 import express from 'express';
-import { sendText } from './services/messenger.js';
+import { sendText, sendPrivateReplyByCommentId } from './services/messenger.js';
 import {
   handleCallbackQuery,
   editTelegramMessageText,
@@ -387,6 +387,111 @@ async function telegramWebhookHandler(req, res) {
  */
 app.post('/telegram-webhook', telegramWebhookHandler);
 app.post('/telegram/webhook', telegramWebhookHandler);
+
+function verifyOutreachSecret(req) {
+  const secret = String(
+    process.env.OUTREACH_WEBHOOK_SECRET || process.env.FB_VERIFY_TOKEN || ''
+  ).trim();
+  if (!secret) return false;
+
+  const headerToken = String(req.get('X-Soda-Outreach-Secret') || '').trim();
+  if (!headerToken) return false;
+
+  const a = Buffer.from(headerToken);
+  const b = Buffer.from(secret);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+/**
+ * Internal endpoint for Tier 2 comment-to-DM outreach (dry-run by default).
+ */
+app.post('/internal/tier2-outreach', async (req, res) => {
+  if (!verifyOutreachSecret(req)) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  }
+
+  const body = req.body || {};
+  const platform = String(body.platform || '').trim().toLowerCase();
+  const commentId = String(body.comment_id || '').trim();
+  const igUserId = String(body.ig_user_id || '').trim();
+  const isLive = body.confirm_live === true;
+  const messageText =
+    String(body.message || '').trim() ||
+    'Dạ chào bạn 🤍 Tụi mình là SODA HOUSE Đà Lạt, thấy bạn đang quan tâm phòng/giá từ bài viết nên tụi mình chủ động nhắn tin hỗ trợ liền ạ. Bạn cho tụi mình xin ngày nhận - trả phòng và số lượng người để tụi mình kiểm tra phòng trống & báo giá chính xác ngay cho bạn nhé (hoặc gọi/Zalo quản lý 0583324447 ạ)!';
+
+  if (platform === 'tiktok') {
+    return res.status(200).json({
+      ok: false,
+      proactive_dm_allowed: false,
+      reason: 'TIKTOK_HOTLINE_ONLY',
+      platform,
+      public_reply_suggestion:
+        'Dạ để tụi mình kiểm tra phòng trống và báo giá chính xác theo ngày đi, bạn gọi/nhắn Zalo hotline quản lý 0583324447 hoặc nhắn tin qua Fanpage Facebook (Soda House Đà Lạt) / Instagram @sodahouse_dalat giúp tụi mình nha 🤍',
+    });
+  }
+
+  if (platform === 'threads') {
+    return res.status(200).json({
+      ok: false,
+      supported: false,
+      reason: 'THREADS_DM_API_UNSUPPORTED',
+      platform,
+      public_reply_suggestion:
+        'Dạ để tụi mình báo giá chính xác theo ngày đi và kiểm tra phòng trống ngay, bạn nhắn tin qua Facebook Messenger (Soda House Đà Lạt) / Instagram @sodahouse_dalat (chatbot tụi mình trực 24/7) hoặc gọi/Zalo quản lý 0583324447 nha 🤍',
+    });
+  }
+
+  if (platform !== 'facebook' && platform !== 'instagram') {
+    return res.status(400).json({
+      ok: false,
+      error: 'Invalid platform (expected facebook|instagram|threads|tiktok)',
+    });
+  }
+
+  if (!commentId) {
+    return res.status(400).json({ ok: false, error: 'Missing comment_id' });
+  }
+
+  if (!isLive) {
+    const targetId =
+      platform === 'instagram'
+        ? igUserId || String(process.env.IG_USER_ID || '').trim()
+        : String(process.env.FB_PAGE_ID || '').trim();
+    return res.status(200).json({
+      ok: true,
+      mode: 'dry_run',
+      platform,
+      comment_id: commentId,
+      target_id_set: Boolean(targetId),
+      message_preview: messageText,
+    });
+  }
+
+  try {
+    const result = await sendPrivateReplyByCommentId({
+      platform,
+      commentId,
+      text: messageText,
+      igUserId,
+    });
+    return res.status(200).json({
+      ok: true,
+      mode: 'live',
+      platform,
+      comment_id: commentId,
+      result,
+    });
+  } catch (err) {
+    return res.status(502).json({
+      ok: false,
+      mode: 'live',
+      platform,
+      comment_id: commentId,
+      error: String(err?.message || err),
+    });
+  }
+});
 
 function verifySepayApiKey(req) {
   const apiKey = process.env.SEPAY_API_KEY;

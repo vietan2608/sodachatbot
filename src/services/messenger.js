@@ -296,3 +296,73 @@ export async function sendGenericCarousel(psid, cards = []) {
     },
   });
 }
+
+/**
+ * Send a Meta Private Reply DM triggered from a public Facebook or Instagram comment_id.
+ * Supports `messengerTransport` mock during unit tests.
+ *
+ * @param {{ platform?: 'facebook'|'instagram', commentId: string, text: string, igUserId?: string }} options
+ */
+export async function sendPrivateReplyByCommentId({
+  platform = 'facebook',
+  commentId,
+  text,
+  igUserId = '',
+} = {}) {
+  const normPlatform = String(platform || '').trim().toLowerCase();
+  if (normPlatform !== 'facebook' && normPlatform !== 'instagram') {
+    throw new Error(`Unsupported private reply platform: ${normPlatform}`);
+  }
+  const cleanCommentId = String(commentId || '').trim();
+  const cleanText = String(text || '').trim();
+  if (!cleanCommentId) {
+    throw new Error('sendPrivateReplyByCommentId requires commentId');
+  }
+  if (!cleanText) {
+    throw new Error('sendPrivateReplyByCommentId requires non-empty text');
+  }
+
+  const targetId =
+    normPlatform === 'instagram'
+      ? String(igUserId || process.env.IG_USER_ID || '').trim()
+      : String(process.env.FB_PAGE_ID || 'me').trim() || 'me';
+
+  if (normPlatform === 'instagram' && !targetId) {
+    throw new Error('Missing IG_USER_ID for Instagram Private Reply');
+  }
+
+  if (messengerTransport) {
+    return messengerTransport({
+      type: 'private_reply',
+      platform: normPlatform,
+      commentId: cleanCommentId,
+      text: cleanText,
+      targetId,
+    });
+  }
+
+  const token =
+    normPlatform === 'instagram'
+      ? process.env.IG_ACCESS_TOKEN || getPageAccessToken()
+      : getPageAccessToken();
+
+  const url = `${GRAPH_API_BASE}/${encodeURIComponent(targetId)}/messages?access_token=${encodeURIComponent(token)}`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      recipient: { comment_id: cleanCommentId },
+      message: { text: cleanText },
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const rawMsg = data?.error?.message || res.statusText || 'Unknown Private Reply API error';
+    const safeMsg = String(rawMsg)
+      .replace(/(access_token=)[^&\s"']+/gi, '$1<REDACTED>')
+      .replace(/\b(EAA[A-Za-z0-9_-]{20,}|THAA[A-Za-z0-9_-]{20,})\b/g, '<REDACTED_TOKEN>');
+    throw new Error(`Private Reply API error (${normPlatform}, ${res.status}): ${safeMsg}`);
+  }
+  return data;
+}
