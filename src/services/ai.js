@@ -19,6 +19,7 @@ import {
   sendGenericCarousel,
   sendImageFromBuffer,
   sendImageUrl,
+  isInstagramRecipient,
   truncateText,
 } from './messenger.js';
 import { sendTelegramMessage, sendTelegramPhoto } from './telegram.js';
@@ -145,6 +146,7 @@ function buildSystemInstruction(psid) {
     '# NGỮ CẢNH HỆ THỐNG HIỆN TẠI',
     `- Thời gian hiện tại (Asia/Ho_Chi_Minh): ${vnNow}`,
     `- Sender PSID của khách đang nhắn: ${psid}`,
+    `- Kênh khách đang nhắn: ${isInstagramRecipient(psid) ? 'Instagram DM' : 'Facebook Messenger'}`,
     '- Khi gọi tool `create_booking_and_qr` hoặc `request_human_support`, luôn truyền đúng `psid` này.',
     '- Xưng hô THỐNG NHẤT: Luôn gọi khách là "anh/chị" và tự xưng là "em" trong mọi câu trả lời (không dùng "bạn", "mình" hay "quý khách").',
     '- Văn phong SÚC TÍCH: Giữ giọng thân thiện, ấm áp kiểu Đà Lạt ("dạ", "anh/chị", "em") nhưng câu từ thật ngắn gọn, đi thẳng vào trọng tâm (gạch đầu dòng rõ ràng, bỏ các câu mở/kết dài dòng hay lặp lại ý).',
@@ -754,6 +756,7 @@ export async function toolSendRoomPhotos({ room_id }, psid) {
     return { success: false, error: `Không tìm thấy phòng ${room_id}` };
   }
 
+  const isIg = isInstagramRecipient(psid);
   const rawAttachments = String(
     room.image_attachment_ids || room.attachment_ids || ''
   ).trim();
@@ -772,11 +775,28 @@ export async function toolSendRoomPhotos({ room_id }, psid) {
         .filter((id) => /^\d+$/.test(id))
     : [];
 
-  if (attachmentIds.length > 0) {
-    await sendMultipleImages(psid, attachmentIds);
-  }
-  if (videoAttachmentIds.length > 0) {
-    await sendMultipleVideos(psid, videoAttachmentIds);
+  let sentImagesCount = 0;
+  let sentVideosCount = 0;
+  if (isIg) {
+    // Facebook reusable attachment_ids cannot be sent on Instagram DM; use direct HTTPS URL if available.
+    if (room.image_url) {
+      await sendImageUrl(psid, String(room.image_url).trim())
+        .then(() => {
+          sentImagesCount = 1;
+        })
+        .catch((err) => {
+          console.warn('[AI] Instagram room image_url send failed:', err.message);
+        });
+    }
+  } else {
+    if (attachmentIds.length > 0) {
+      await sendMultipleImages(psid, attachmentIds);
+      sentImagesCount = attachmentIds.length;
+    }
+    if (videoAttachmentIds.length > 0) {
+      await sendMultipleVideos(psid, videoAttachmentIds);
+      sentVideosCount = videoAttachmentIds.length;
+    }
   }
 
   const weekdayNum = parseVndAmount(
@@ -806,11 +826,11 @@ export async function toolSendRoomPhotos({ room_id }, psid) {
   return {
     success: true,
     room_id: room.room_id,
-    sent_attachments: attachmentIds.length,
-    sent_videos: videoAttachmentIds.length,
+    sent_attachments: sentImagesCount,
+    sent_videos: sentVideosCount,
     sent_card: true,
     note:
-      attachmentIds.length === 0 && videoAttachmentIds.length > 0
+      sentImagesCount === 0 && sentVideosCount > 0
         ? 'Đã gửi video quay thực tế phòng (hiện homestay dùng video thay ảnh tĩnh) kèm nút Đặt phòng này.'
         : undefined,
   };
@@ -963,16 +983,20 @@ export async function toolCreateBookingAndQr({
     `&des=${encodeURIComponent(transferContent)}`;
 
   // Chỉ gửi ảnh QR (không gọi sendText ở đây để tránh trùng lặp với câu trả lời của Gemini)
-  try {
-    const qrRes = await fetchMedia(qrUrl);
-    if (!qrRes.ok) {
-      throw new Error(`SePay QR HTTP ${qrRes.status}`);
-    }
-    const qrBuffer = Buffer.from(await qrRes.arrayBuffer());
-    await sendImageFromBuffer(psid, qrBuffer, `${booking.booking_id}.png`, 'image/png');
-  } catch (err) {
-    console.warn('[AI] QR buffer upload failed, falling back to sendImageUrl:', err.message);
+  if (isInstagramRecipient(psid)) {
     await sendImageUrl(psid, qrUrl);
+  } else {
+    try {
+      const qrRes = await fetchMedia(qrUrl);
+      if (!qrRes.ok) {
+        throw new Error(`SePay QR HTTP ${qrRes.status}`);
+      }
+      const qrBuffer = Buffer.from(await qrRes.arrayBuffer());
+      await sendImageFromBuffer(psid, qrBuffer, `${booking.booking_id}.png`, 'image/png');
+    } catch (err) {
+      console.warn('[AI] QR buffer upload failed, falling back to sendImageUrl:', err.message);
+      await sendImageUrl(psid, qrUrl);
+    }
   }
 
   // Tự động thông báo Telegram cho quản lý

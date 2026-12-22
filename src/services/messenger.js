@@ -19,6 +19,37 @@ function getPageAccessToken() {
   return token;
 }
 
+function redactGraphError(msg) {
+  return String(msg)
+    .replace(/(access_token=)[^&\s"']+/gi, '$1<REDACTED>')
+    .replace(/\b(EAA[A-Za-z0-9_-]{20,}|THAA[A-Za-z0-9_-]{20,})\b/g, '<REDACTED_TOKEN>');
+}
+
+/**
+ * Parse a recipient identifier into channel + raw platform ID.
+ * Instagram recipients are prefixed with `ig:` (e.g. `ig:17841999999999999`).
+ *
+ * @param {string} recipientId
+ * @returns {{ channel: 'facebook'|'instagram', id: string }}
+ */
+export function parseRecipient(recipientId) {
+  const raw = String(recipientId ?? '').trim();
+  if (raw.startsWith('ig:')) {
+    return { channel: 'instagram', id: raw.slice(3).trim() };
+  }
+  return { channel: 'facebook', id: raw };
+}
+
+/**
+ * Return true when the recipient identifier routes to Instagram DM.
+ *
+ * @param {string} recipientId
+ * @returns {boolean}
+ */
+export function isInstagramRecipient(recipientId) {
+  return parseRecipient(recipientId).channel === 'instagram';
+}
+
 /**
  * Truncate text safely to at most maxLen characters (default 80 for Generic Template).
  *
@@ -32,9 +63,33 @@ export function truncateText(text, maxLen = 80) {
   return `${str.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
-async function callSendApi(payload) {
+async function callSendApi(payload, { channel = 'facebook' } = {}) {
   if (messengerTransport) {
+    if (channel === 'instagram') {
+      return messengerTransport({ type: 'api', channel: 'instagram', payload });
+    }
     return messengerTransport({ type: 'api', payload });
+  }
+
+  if (channel === 'instagram') {
+    const token = process.env.IG_ACCESS_TOKEN || getPageAccessToken();
+    const igUserId = String(process.env.IG_USER_ID || 'me').trim() || 'me';
+    const igPayload = { ...payload };
+    delete igPayload.messaging_type;
+    const url = `${GRAPH_API_BASE}/${encodeURIComponent(igUserId)}/messages?access_token=${encodeURIComponent(token)}`;
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(igPayload),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const errMsg = data?.error?.message || res.statusText || 'Unknown Instagram Messaging API error';
+      throw new Error(`Instagram Messaging API error (${res.status}): ${redactGraphError(errMsg)}`);
+    }
+    return data;
   }
 
   const token = getPageAccessToken();
@@ -49,7 +104,7 @@ async function callSendApi(payload) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const errMsg = data?.error?.message || res.statusText || 'Unknown Messenger API error';
-    throw new Error(`Messenger API error (${res.status}): ${errMsg}`);
+    throw new Error(`Messenger API error (${res.status}): ${redactGraphError(errMsg)}`);
   }
   return data;
 }
@@ -61,10 +116,14 @@ async function callSendApi(payload) {
  * @param {'typing_on'|'typing_off'|'mark_seen'} [action='typing_on']
  */
 export async function sendSenderAction(psid, action = 'typing_on') {
-  return callSendApi({
-    recipient: { id: String(psid) },
-    sender_action: action,
-  });
+  const { channel, id } = parseRecipient(psid);
+  return callSendApi(
+    {
+      recipient: { id },
+      sender_action: action,
+    },
+    { channel }
+  );
 }
 
 /**
@@ -83,13 +142,15 @@ export async function sendTypingOn(psid) {
  * @param {string} text
  */
 export async function sendText(psid, text) {
-  return callSendApi({
-    recipient: { id: String(psid) },
-    messaging_type: 'RESPONSE',
+  const { channel, id } = parseRecipient(psid);
+  const payload = {
+    recipient: { id },
+    ...(channel === 'facebook' ? { messaging_type: 'RESPONSE' } : {}),
     message: {
       text: String(text),
     },
-  });
+  };
+  return callSendApi(payload, { channel });
 }
 
 /**
@@ -100,9 +161,10 @@ export async function sendText(psid, text) {
  * @param {string} attachmentId
  */
 async function sendAttachmentById(psid, type, attachmentId) {
-  return callSendApi({
-    recipient: { id: String(psid) },
-    messaging_type: 'RESPONSE',
+  const { channel, id } = parseRecipient(psid);
+  const payload = {
+    recipient: { id },
+    ...(channel === 'facebook' ? { messaging_type: 'RESPONSE' } : {}),
     message: {
       attachment: {
         type,
@@ -111,7 +173,8 @@ async function sendAttachmentById(psid, type, attachmentId) {
         },
       },
     },
-  });
+  };
+  return callSendApi(payload, { channel });
 }
 
 /**
@@ -141,8 +204,26 @@ export async function sendVideoByAttachmentId(psid, attachmentId) {
  * @param {string} imageUrl
  */
 export async function sendImageUrl(psid, imageUrl) {
+  const { channel, id } = parseRecipient(psid);
+  if (channel === 'instagram') {
+    return callSendApi(
+      {
+        recipient: { id },
+        message: {
+          attachment: {
+            type: 'image',
+            payload: {
+              url: String(imageUrl),
+            },
+          },
+        },
+      },
+      { channel: 'instagram' }
+    );
+  }
+
   return callSendApi({
-    recipient: { id: String(psid) },
+    recipient: { id },
     messaging_type: 'RESPONSE',
     message: {
       attachment: {
@@ -170,6 +251,12 @@ export async function sendImageFromBuffer(
   filename = 'qr.png',
   mimeType = 'image/png'
 ) {
+  if (isInstagramRecipient(psid)) {
+    throw new Error(
+      'Instagram DM does not support Messenger binary message_attachments upload; use sendImageUrl'
+    );
+  }
+
   if (messengerTransport) {
     return messengerTransport({
       type: 'upload_image',
@@ -282,19 +369,23 @@ export async function sendGenericCarousel(psid, cards = []) {
     return element;
   });
 
-  return callSendApi({
-    recipient: { id: String(psid) },
-    messaging_type: 'RESPONSE',
-    message: {
-      attachment: {
-        type: 'template',
-        payload: {
-          template_type: 'generic',
-          elements,
+  const { channel, id } = parseRecipient(psid);
+  return callSendApi(
+    {
+      recipient: { id },
+      ...(channel === 'facebook' ? { messaging_type: 'RESPONSE' } : {}),
+      message: {
+        attachment: {
+          type: 'template',
+          payload: {
+            template_type: 'generic',
+            elements,
+          },
         },
       },
     },
-  });
+    { channel }
+  );
 }
 
 /**

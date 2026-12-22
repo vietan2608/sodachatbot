@@ -93,11 +93,11 @@ app.post('/webhook', (req, res) => {
   }
 
   const body = req.body;
-  if (body?.object !== 'page') {
+  if (body?.object !== 'page' && body?.object !== 'instagram') {
     return res.sendStatus(404);
   }
 
-  console.log('[Webhook] Received page event, entries:', body.entry?.length || 0);
+  console.log(`[Webhook] Received ${body.object} event, entries:`, body.entry?.length || 0);
 
   // Acknowledge immediately within milliseconds
   res.status(200).send('EVENT_RECEIVED');
@@ -773,29 +773,44 @@ async function processSepayWebhook(payload) {
 }
 
 /**
- * Asynchronous handler for Meta Page webhook entries.
+ * Asynchronous handler for Meta Page & Instagram webhook entries.
  */
 async function processMessengerWebhook(body) {
+  const isInstagram = body?.object === 'instagram';
+  const configuredIgId = String(process.env.IG_USER_ID || '').trim();
   const entries = Array.isArray(body?.entry) ? body.entry : [];
   for (const entry of entries) {
+    const entryId = String(entry?.id || '').trim();
     const events = Array.isArray(entry.messaging) ? entry.messaging : [];
     for (const event of events) {
       if (event.message?.is_echo) continue;
-      await handleMessagingEvent(event);
+      if (isInstagram) {
+        const senderId = String(event?.sender?.id || '').trim();
+        if (!senderId) continue;
+        if (senderId === entryId || (configuredIgId && senderId === configuredIgId)) continue;
+        if (!event.message && !event.postback) continue;
+      }
+      await handleMessagingEvent(event, {
+        channel: isInstagram ? 'instagram' : 'facebook',
+      });
     }
   }
 }
 
-async function handleMessagingEvent(event) {
-  const psid = event?.sender?.id;
-  if (!psid) return;
+async function handleMessagingEvent(event, { channel = 'facebook' } = {}) {
+  const rawSenderId = event?.sender?.id;
+  if (!rawSenderId) return;
+  const psid = channel === 'instagram' ? `ig:${rawSenderId}` : String(rawSenderId);
 
   try {
     if (event.message) {
+      const text = event.message.text || '';
+      const attachments = event.message.attachments || [];
+      if (!text && (!Array.isArray(attachments) || attachments.length === 0)) return;
       await handleIncomingCustomerMessage({
         psid,
-        text: event.message.text || '',
-        attachments: event.message.attachments || [],
+        text,
+        attachments,
       });
     } else if (event.postback?.payload) {
       const payload = String(event.postback.payload);
@@ -810,7 +825,8 @@ async function handleMessagingEvent(event) {
       });
     }
   } catch (err) {
-    console.error(`[Messenger] Failed handling event for ${psid}:`, err);
+    const label = channel === 'instagram' ? 'Instagram' : 'Messenger';
+    console.error(`[${label}] Failed handling event for ${psid}:`, err);
   }
 }
 
