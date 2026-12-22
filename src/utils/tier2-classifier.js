@@ -36,10 +36,17 @@ const TIER3_PATTERNS = [
 ];
 
 const TIER2_PHRASE_RE =
-  /\b(bao gia|bang gia|xin gia|ib gia|inbox gia|gia phong|gia sao|gia ntn|gia the nao|gia bnh|gia bao nhieu|bao nhieu tien|bao nhieu 1 dem|bao nhieu mot dem|nhieu 1 dem|may tram|con phong|phong trong|check phong|dat phong|giu phong|book phong|booking|dat coc|tien coc|phu thu|nguyen can|tu van phong|con lich|cuoi tuan con|tet con|le con)\b/i;
+  /\b(bao gia|bang gia|xin gia|ib gia|inbox gia|gia (?:phong|phog|phg)|gia sao|gia ntn|gia the nao|gia nhu nao|gia bn|gia bnh|gia nhiu|gia bao nhieu|bao nhieu tien|bao nhieu 1 dem|bao nhieu mot dem|nhieu 1 dem|may tram|(?:con|trong|check|dat|giu|book|thue)\s+(?:phong|phog|phg)|(?:phong|phog|phg)\s+(?:trong|con)|booking|dat coc|tien coc|phu thu|nguyen can|tu van (?:phong|phog|phg)|con lich|cuoi tuan con|tet con|le con)\b/i;
+
+const TIER2_FLEX_PATTERNS = [
+  /\b(?:cuoi tuan|tuan nay|tuan sau|thu [2-7]|chu nhat|cn|ngay \d{1,2}|\d{1,2}\/\d{1,2}|tet|le|noel|giang sinh|thang \d{1,2})\b(?:\s+\S+){0,4}\s+\b(?:con|trong|full|het|gia|bn|bnh|nhiu|nhieu)\b/i,
+  /\b(?:bao nhieu|bao nhiu|bnh|nhiu|bn)\s+(?:tien|1 dem|mot dem|dem|1 phong|phong|phog|phg|vay|a|nha|shop|home)\b/i,
+  /\bgia\s*(?:sao|ntn|the nao|nhu nao|bn|bnh|nhiu|bao nhieu|nhieu|1 dem|mot dem|cuoi tuan|le|tet|ngay)\b/i,
+  /\b(?:ib|inbox|nhan tin|tu van|check)\s+(?:minh|giup|dum|e|em|cho minh|cho em|voi|nha|nhe|giup minh|giup em|gia|phong|phog|phg|lich)\b/i,
+];
 
 const TIER2_SHORT_RE =
-  /^(gia|ib|inbox|tu van|bao gia|check phong|dat phong)[?!.\s🤍🌿]*$/i;
+  /^(gia|ib|inbox|tu van|bao gia|check phong|dat phong|con phong|con phog|con ko|con khong|bn|bnh|nhiu)[?!.\s🤍🌿]*$/i;
 
 export function normalizeVietnamese(text) {
   return String(text || '')
@@ -66,6 +73,13 @@ export function classifyCommentTier(text) {
   const phraseMatch = norm.match(TIER2_PHRASE_RE);
   if (phraseMatch) {
     return { tier: 'tier2', matched: phraseMatch[0] };
+  }
+
+  for (const re of TIER2_FLEX_PATTERNS) {
+    const m = norm.match(re);
+    if (m) {
+      return { tier: 'tier2', matched: m[0] };
+    }
   }
 
   if (TIER2_SHORT_RE.test(norm)) {
