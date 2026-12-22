@@ -8,6 +8,7 @@ import {
 } from './helpers/sandbox.js';
 import {
   parseVnDateTime,
+  normalizeFutureStayDates,
   findAvailableUnits,
   evaluateStayAvailability,
   matchTargetRooms,
@@ -16,7 +17,13 @@ import {
 import {
   toolCheckAvailability,
   toolCreateBookingAndQr,
+  toolSendRoomPhotos,
+  handleIncomingCustomerMessage,
+  setMessageDebounceMs,
+  setReceiptClassifier,
+  resetReceiptClassifier,
 } from '../src/services/ai.js';
+import { advanceMockTime } from '../src/utils/clock.js';
 import { createBookingWithLock } from '../src/services/sheets.js';
 import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
 import { processSepayWebhook, processTelegramUpdate } from '../src/server.js';
@@ -1339,5 +1346,104 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(splitRes.insufficient_for_full_stay, true);
     assert.equal(splitRes.has_split_stay_conflict, true);
     assert.deepEqual(splitRes.available_rooms, []);
+  });
+
+  it('TC35: auto-rolls past dates to next year in check_availability & create_booking_and_qr, keeps same-day intact', async () => {
+    const sb = createHomestaySandbox({
+      now: '2026-12-22 21:26:00',
+      rooms: [
+        {
+          room_id: 'DON-VD',
+          room_name: 'Phòng View Đồi',
+          max_guests: '2',
+          total_units: '2',
+          price_weekday: '600.000 ₫',
+          price_weekend: '600.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          video_attachment_ids: '2846287169099804',
+        },
+      ],
+    });
+    activeSandbox = sb;
+
+    // 1. Cross-year check: 2026-12-30 -> 2026-01-02 rolls check-out to 2027-01-02
+    const crossYear = normalizeFutureStayDates({
+      checkIn: '2026-12-30 14:00',
+      checkOut: '2026-01-02 12:00',
+      now: parseVnDateTime('2026-12-22 21:26:00'),
+    });
+    assert.equal(crossYear.checkIn, '2026-12-30 14:00');
+    assert.equal(crossYear.checkOut, '2027-01-02 12:00');
+    assert.equal(crossYear.rolledForward, true);
+
+    // 2. Same-day booking after 14:00 keeps 2026-12-22 (does NOT jump to 2027)
+    const sameDay = normalizeFutureStayDates({
+      checkIn: '2026-12-22 14:00',
+      checkOut: '2026-12-23 12:00',
+      now: parseVnDateTime('2026-12-22 21:26:00'),
+    });
+    assert.equal(sameDay.checkIn, '2026-12-22 14:00');
+    assert.equal(sameDay.checkOut, '2026-12-23 12:00');
+    assert.equal(sameDay.rolledForward, false);
+
+    // 3. Past month/day ("2026-01-16 -> 2026-01-18") auto-rolls to 2027-01-16 -> 2027-01-18
+    const avail = await toolCheckAvailability({
+      check_in: '2026-01-16 14:00',
+      check_out: '2026-01-18 12:00',
+      guests: 2,
+    });
+    assert.equal(avail.error, undefined);
+    assert.equal(avail.check_in, '2027-01-16 14:00');
+    assert.equal(avail.check_out, '2027-01-18 12:00');
+    assert.equal(avail.available_rooms[0].display_nightly_price, '600.000đ/đêm');
+
+    const bookingRes = await toolCreateBookingAndQr({
+      psid: 'psid_next_year',
+      customer_name: 'Tâm Nguyễn',
+      phone: '0945006413',
+      room_id: 'DON-VD',
+      check_in: '2026-01-16 14:00',
+      check_out: '2026-01-18 12:00',
+      guests: 2,
+    });
+    assert.equal(bookingRes.success, true);
+    assert.ok(String(bookingRes.check_in).startsWith('2027-01-16'));
+    assert.ok(String(bookingRes.check_out).startsWith('2027-01-18'));
+    assert.equal(Number(bookingRes.nights), 2);
+    assert.equal(Number(bookingRes.total_price), 1200000);
+    assert.equal(Number(bookingRes.deposit_amount), 600000);
+
+    // 4. toolSendRoomPhotos skips carousel card when video was sent
+    const photoRes = await toolSendRoomPhotos({ room_id: 'DON-VD' }, 'psid_next_year');
+    assert.equal(photoRes.sent_videos, 1);
+    assert.equal(photoRes.sent_card, false);
+    assert.ok(photoRes.instruction_note.includes('tham khảo thêm phòng nào nữa không'));
+  });
+
+  it('TC36: suppresses redundant greeting for short follow-up text right after receipt image', async () => {
+    const sb = createHomestaySandbox({ now: '2026-12-22 21:26:00' });
+    activeSandbox = sb;
+    setMessageDebounceMs(0);
+    setReceiptClassifier(async () => ({ isReceipt: true, reason: 'mock_receipt' }));
+    try {
+      const psid = 'psid_receipt_followup';
+      await handleIncomingCustomerMessage({
+        psid,
+        text: '',
+        attachments: [{ type: 'image', payload: { url: 'mock://receipt.png' } }],
+      });
+      advanceMockTime(2000);
+      await handleIncomingCustomerMessage({
+        psid,
+        text: 'mình gửi nhé',
+      });
+
+      const texts = sb.getMessengerTexts(psid);
+      assert.equal(texts.length, 1);
+      assert.ok(texts[0].includes('chuyển quản lý kiểm tra'));
+    } finally {
+      resetReceiptClassifier();
+    }
   });
 });

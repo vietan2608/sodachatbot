@@ -5,6 +5,7 @@ import {
   calculateStayPrice,
   findAvailableUnits,
   parseVnDateTime,
+  getVnDateParts,
   validateCustomerInfo,
   getRoomGuestLimits,
   resolveRoomBufferHrs,
@@ -281,7 +282,10 @@ export async function createBookingWithLock({
   }
 
   const currentNowMs = nowMs();
-  if (reqInMs < currentNowMs) {
+  if (
+    getVnDateParts(reqInMs).dateStr < getVnDateParts(currentNowMs).dateStr ||
+    reqOutMs <= currentNowMs
+  ) {
     return {
       success: false,
       reason: 'PAST_DATE',

@@ -221,6 +221,66 @@ export function addVnDays(dateStr, days) {
   return getVnDateParts(baseMs + days * MS_PER_DAY).dateStr;
 }
 
+function formatPartsWithYear(parts, year) {
+  const dateStr = `${year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+  return `${dateStr} ${parts.timeStr}`;
+}
+
+/**
+ * Automatically roll past stay dates forward to the next year (in Asia/Ho_Chi_Minh).
+ * Example: on 2026-12-22, "2026-01-16 14:00 -> 2026-01-18 12:00" becomes
+ * "2027-01-16 14:00 -> 2027-01-18 12:00".
+ * Same-day bookings (check-in date === today) keep the current year.
+ * Cross-year bookings with inverted year (2026-12-30 -> 2026-01-02) roll check-out to 2027-01-02.
+ */
+export function normalizeFutureStayDates({ checkIn, checkOut, now = nowMs() }) {
+  const rawInMs = parseVnDateTime(checkIn);
+  const rawOutMs = parseVnDateTime(checkOut);
+  const currentNowMs = typeof now === 'number' ? now : parseVnDateTime(now);
+
+  const todayDateStr = getVnDateParts(currentNowMs).dateStr;
+  const inParts = getVnDateParts(rawInMs);
+  const outParts = getVnDateParts(rawOutMs);
+
+  let targetInYear = inParts.year;
+  let normalizedIn = checkIn;
+  let normalizedInMs = rawInMs;
+
+  if (inParts.dateStr < todayDateStr) {
+    while (true) {
+      targetInYear += 1;
+      const candidateStr = formatPartsWithYear(inParts, targetInYear);
+      const candidateMs = parseVnDateTime(candidateStr);
+      if (getVnDateParts(candidateMs).dateStr >= todayDateStr) {
+        normalizedIn = candidateStr;
+        normalizedInMs = candidateMs;
+        break;
+      }
+    }
+  }
+
+  const yearDelta = targetInYear - inParts.year;
+  let targetOutYear = outParts.year <= inParts.year ? outParts.year + yearDelta : outParts.year;
+  let normalizedOut = yearDelta > 0 && outParts.year <= inParts.year
+    ? formatPartsWithYear(outParts, targetOutYear)
+    : checkOut;
+  let normalizedOutMs = parseVnDateTime(normalizedOut);
+
+  if (normalizedOutMs <= normalizedInMs && outParts.month < inParts.month) {
+    targetOutYear = targetInYear + 1;
+    normalizedOut = formatPartsWithYear(outParts, targetOutYear);
+    normalizedOutMs = parseVnDateTime(normalizedOut);
+  }
+
+  return {
+    checkIn: normalizedIn,
+    checkOut: normalizedOut,
+    inMs: normalizedInMs,
+    outMs: normalizedOutMs,
+    rolledForward: normalizedIn !== checkIn || normalizedOut !== checkOut,
+  };
+}
+
 /**
  * Determine whether a booking currently blocks room inventory.
  * Ignores CANCELLED bookings and HOLD bookings whose hold_expires_at has passed.

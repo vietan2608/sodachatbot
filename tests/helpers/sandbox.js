@@ -20,6 +20,7 @@ export const TAB_HEADERS = Object.freeze({
     'deposit_pct',
     'cleaning_buffer_hrs',
     'image_attachment_ids',
+    'video_attachment_ids',
     'description',
   ],
   BOOKINGS: [

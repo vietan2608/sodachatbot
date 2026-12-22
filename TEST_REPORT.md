@@ -3,9 +3,9 @@
 - **Dự án**: Soda House — Chatbot Facebook Messenger Homestay Đà Lạt
 - **Mốc thời gian giả lập (Mock Clock)**: `2026-12-22 09:00:00` (`Asia/Ho_Chi_Minh`, UTC+7)
 - **Kết quả xác nhận cuối cùng**:
-  - **Tầng 1 (`npm run test:engine`)**: **34 / 34 PASS** (5 nhóm)
+  - **Tầng 1 (`npm run test:engine`)**: **36 / 36 PASS** (5 nhóm)
   - **Unit test cũ (`npm run test:logic`)**: **9 / 9 PASS** (3 nhóm)
-  - **Tầng 2 AI Simulator (`npm run test:sim`)**: **15 / 15 PASS** (Gemini API thật trên Sandbox hoàn toàn cô lập)
+  - **Tầng 2 AI Simulator (`npm run test:sim`)**: **16 / 16 PASS** (Gemini API thật trên Sandbox hoàn toàn cô lập)
 
 ---
 
@@ -26,7 +26,7 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 ## 2. Kết quả Kiểm thử Tầng 1 (`tests/booking-engine.test.js`)
 
 - **Lần chạy 1 (trước khi tự sửa lỗi)**: `11 PASS / 17 FAIL`
-- **Lần chạy sau Self-Healing & sweep cuối**: **`34 PASS / 0 FAIL`**
+- **Lần chạy sau Self-Healing & sweep cuối**: **`36 PASS / 0 FAIL`**
 
 | Mã | Nhóm | Kịch bản | Trạng thái |
 |---|---|---|---|
@@ -64,6 +64,8 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 | TC32 | `suggestedCheckIn` & regex phụ thu | Ẩn `suggestedCheckIn` khi xung đột giữa kỳ nhiều ngày; parse chuẩn rule `"sau 05:00 sáng (đến trước 14:00): phụ thu 30%"` (`08:00` → `30%`, `05:00` → `50%`, `02:00` → `100%`) | PASS |
 | TC33 | Dữ liệu thật (3 tầng sức chứa) | Khớp 100% Sheet thật: `01/01 → 03/01` **8 khách** đủ tiêu chuẩn (Tầng A); **9 & 10 khách** bật `requires_extra_mattress_proposal: true` (lót nệm Luxury, 10 khách = phụ thu `600.000đ`, tổng `7.350.000đ`, Tầng B); **11 & 12 khách** hết phòng (`available_count: 0`, Tầng C); `24/12 → 28/12` **20 khách** Tầng B (`['2026-12-25', '2026-12-26']`), **22 khách** Tầng C | PASS |
 | TC34 | Khớp tên phòng & `split-stay` | Khớp lỗi chính tả `"Phòng Doulbe Lớn"` khi tìm `"Phòng Double Lớn"` / `"phòng đôi lớn"`; phát hiện `has_split_stay_conflict: true` trên nhóm phòng không lót nệm khi mỗi đêm đủ `cap` nhưng liên tục không đủ | PASS |
+| TC35 | Tự nâng năm kế tiếp & video không thẻ | `2026-01-16 → 2026-01-18` (lúc `2026-12-22 21:26`) tự chuyển sang `2027-01-16 → 2027-01-18` và tạo đơn `HOLD` 2 đêm (`1.200.000đ` / cọc `600.000đ`); vắt năm `2026-12-30 → 2026-01-02` nâng ngày trả lên `2027`; đặt cùng ngày giữ nguyên `2026-12-22`; `toolSendRoomPhotos` bỏ thẻ nút thừa khi đã gửi video | PASS |
+| TC36 | Tin nhắn rời sau biên lai | Gửi ảnh biên lai rồi gửi tiếp `"mình gửi nhé"` sau 2 giây -> chỉ gửi 1 phản hồi chuyển quản lý kiểm tra, không chào lại thừa | PASS |
 
 ---
 
@@ -71,7 +73,7 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 
 - **Vòng 1**: `11 PASS / 1 FAIL` (`S09` không gọi `request_human_support`; phát hiện thêm lỗi tiềm ẩn AI cộng lặp phụ thu nhận sớm ở `S08`)
 - **Vòng 2 (vá `ai.js` và chạy `--only=S08,S09`)**: `2 PASS / 0 FAIL`
-- **Sweep cuối cùng (toàn bộ 15 kịch bản với cơ chế kiểm tra sức chứa 3 tầng: Tiêu chuẩn → Đề xuất lót nệm → Hết phòng)**: **`15 PASS / 0 FAIL`** (S15 mô phỏng 3 lượt chat thật `8 → 10 → 12` khách kỳ `01/01 → 03/01`)
+- **Sweep cuối cùng (toàn bộ 16 kịch bản với giọng văn Fanpage thật, giá 1 đêm, hỏi tham khảo sau video & tự chuyển ngày sang năm sau)**: **`16 PASS / 0 FAIL`** (S16 tái hiện đủ 3 lượt hội thoại thật của khách `16/1 - 18/1`)
 
 | Mã | Kịch bản | Trạng thái |
 |---|---|---|
@@ -89,7 +91,8 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
 | S11_ANGRY_COMPLAINT_PAUSE | Khách bức xúc đòi gặp quản lý -> xin lỗi `anh/chị` – `em`, gọi `request_human_support`, ghi `bot_paused_until = 2026-12-22 10:00:00` | PASS |
 | S12_SILENT_WHILE_BOT_PAUSED | Nhắn tiếp khi `bot_paused_until` còn hiệu lực -> im lặng hoàn toàn (`0` typing_on, `0` tin nhắn, `0` Telegram) | PASS |
 | S14_MULTI_DAY_SINGLE_NIGHT_SHORTAGE | Đoàn 8 khách hỏi `25/12 → 28/12`, chỉ đêm `26/12` thiếu phòng -> báo ngay không đủ phòng cho cả kỳ, không chào phòng lẻ | PASS |
-| S15_LIVE_SHEET_8_TO_10_GUESTS_SINGLE_DAY_SHORTAGE | Dữ liệu thật (3 lượt): 8 khách (`01/01 → 03/01`, đủ tiêu chuẩn) -> 10 khách (**đề xuất lót nệm Luxury, tổng `7.350.000đ`**) -> 12 khách (hết phòng) | PASS |
+| S15_LIVE_SHEET_8_TO_10_GUESTS_SINGLE_DAY_SHORTAGE | Dữ liệu thật (3 lượt): 8 khách (`01/01 → 03/01`, đủ tiêu chuẩn) -> 10 khách (đề xuất lót nệm Luxury + phụ thu `150k/người/đêm`) -> 12 khách (hết phòng) | PASS |
+| S16_NEXT_YEAR_1NIGHT_PRICE_VIDEO_NO_PUSH_THEN_BOOK | Hội thoại thật `16/1 → 18/1`: báo giá 1 đêm (`450k/600k/750k`), gửi video Luxury hỏi tham khảo (không hối chốt), chốt View Đồi tự nâng lên `2027` (`1.200.000đ` / cọc `600.000đ`) | PASS |
 
 ---
 
@@ -123,7 +126,9 @@ Toàn bộ quá trình test và simulation **KHÔNG** đọc/ghi Google Sheets t
     - *Cách sửa*: Thêm `evaluateStayAvailability`, parse `DD/MM/YYYY` + mặc định `14:00`/`12:00`, xử lý `unassignedOverflow` khóa đủ số căn thực tế, chỉ trả `suggestedCheckIn` khi trùng dọn phòng cùng ngày và còn trống `[soonestMs, reqOutMs]`, ưu tiên regex `afterBeforeMatch` (`startExclusive: true`) trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js); bổ sung `rooms_needed` và chặn trả `available_rooms: []` khi `!stayEval.isSufficientForFullStay` trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js).
 11. **Kiểm tra sức chứa 3 tầng (Tiêu chuẩn → Đề xuất lót nệm → Hết phòng) & lỗi lọc tên `"Phòng Doulbe Lớn"` khi test dữ liệu thật**
     - *Nguyên nhân*: Trước đây `evaluateStayAvailability` tự cộng ngầm nệm phụ lót sàn (`maxAllowedGuests`) vào sức chứa tiêu chuẩn khiến bot không báo rõ khi vượt giường tiêu chuẩn; lọc `room_id` không chuẩn hóa dấu/lỗi chính tả `"Doulbe"` nên tự fallback kiểm tra cả homestay.
-    - *Cách sửa*: Thêm `normalizeViText` & `matchTargetRooms` (hỗ trợ nhóm `"phòng đôi"`/`"phòng đơn"`, lỗi chính tả `"Doulbe"`), chuyển `evaluateStayAvailability` sang kiểm tra theo `standardCapacity` (`max_guests`) mặc định kèm cờ `allowExtraMattress` & `hasSplitStayConflict` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js); bổ sung `buildExtraMattressProposal` trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js) để khi vượt sức chứa tiêu chuẩn nhưng vẫn vừa sức chứa lót nệm xuyên suốt cả kỳ thì chủ động đề xuất phương án lót nệm phụ kèm phụ thu & tổng tiền cả đoàn (còn vượt cả trần lót nệm thì báo hết phòng ngay), đồng thời xử lý `requested_room_unavailable` + `per_night_summary` và ép AI gọi lại `check_availability` khi khách đổi ý.
+    - *Cách sửa*: Thêm `normalizeViText` & `matchTargetRooms` (hỗ trợ nhóm `"phòng đôi"`/`"phòng đơn"`, lỗi chính tả `"Doulbe"`), chuyển `evaluateStayAvailability` sang kiểm tra theo `standardCapacity` (`max_guests`) mặc định kèm cờ `allowExtraMattress` & `hasSplitStayConflict` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js); bổ sung `buildExtraMattressProposal` trong [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js) để khi vượt sức chứa tiêu chuẩn nhưng vẫn vừa sức chứa lót nệm xuyên suốt cả kỳ thì chủ động đề xuất phương án lót nệm phụ kèm phụ thu (còn vượt cả trần lót nệm thì báo hết phòng ngay), đồng thời xử lý `requested_room_unavailable` + `per_night_summary` và ép AI gọi lại `check_availability` khi khách đổi ý.
+12. **Giọng văn thảo mai, lỗi ngày đầu năm sau bị báo quá khứ, hối chốt sau khi gửi video, báo giá gộp nhiều đêm & tin nhắn chào thừa sau biên lai**
+    - *Cách sửa*: Thêm `normalizeFutureStayDates` trong [src/utils/availability.js](file:///Users/vietan/Desktop/Soda_chatbot/src/utils/availability.js) tự nâng mọi ngày đã qua sang năm kế tiếp; cập nhật check cùng ngày trong [src/services/sheets.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/sheets.js); rút gọn & chỉnh giọng văn tự nhiên theo 12 hội thoại Fanpage thật trong [Knowledge_base.md](file:///Users/vietan/Desktop/Soda_chatbot/Knowledge_base.md) và [src/services/ai.js](file:///Users/vietan/Desktop/Soda_chatbot/src/services/ai.js), chỉ báo giá **1 đêm** khi tư vấn (tổng các đêm tính khi chốt đơn), bỏ thẻ `"Đặt phòng này"` sau khi gửi video/ảnh và chỉ hỏi khách có muốn tham khảo thêm phòng nào nữa không, đồng thời chặn câu chào thừa khi khách nhắn rời (`"mình gửi nhé"`) trong 15 giây sau khi gửi biên lai.
 
 ---
 

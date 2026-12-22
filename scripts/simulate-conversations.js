@@ -606,7 +606,7 @@ const SCENARIOS = [
           `Turn 1 should inform double rooms are sold out, got: ${turn1Reply}`
         );
 
-        // Turn 2: 10 guests -> propose extra mattress at Luxury (7.350.000đ)
+        // Turn 2: 10 guests -> propose extra mattress at Luxury (1-night price + extra/guest/night)
         const afterT1 = turn1Texts.length;
         await handleIncomingCustomerMessage({
           psid,
@@ -620,8 +620,8 @@ const SCENARIOS = [
           `Turn 2 should propose extra mattress at Luxury for 10 guests, got: ${turn2Reply}`
         );
         assert(
-          /7[.,]350[.,]000/.test(turn2Reply),
-          `Turn 2 should quote grand total 7.350.000đ, got: ${turn2Reply}`
+          /(150[.,]000|150k|750[.,]000|750k|7[.,]350[.,]000)/i.test(turn2Reply),
+          `Turn 2 should quote nightly price / extra guest surcharge (150k/người/đêm), got: ${turn2Reply}`
         );
         assert(
           !/(DON-TC|DON-VD|DON-LUX|DOI-3NG|DOI-4NG)/.test(turn2Reply),
@@ -653,6 +653,90 @@ const SCENARIOS = [
           `Turn 3 MUST NOT expose internal room_id, got: ${turn3Reply}`
         );
         return { turn1: turn1Texts, turn2: turn2Texts, turn3: turn3Texts };
+      } finally {
+        sb.teardown();
+      }
+    },
+  },
+  {
+    id: 'S16_NEXT_YEAR_1NIGHT_PRICE_VIDEO_NO_PUSH_THEN_BOOK',
+    title: 'Khách hỏi 16/1-18/1 (lúc 22/12): báo giá 1 đêm, gửi video không hối chốt, chốt phòng tự sang năm 2027 & tính tổng 2 đêm',
+    async run() {
+      const liveRooms = [
+        { room_id: 'DON-TC', room_name: 'Phòng Tiêu Chuẩn', max_guests: '2', total_units: '3', price_weekday: '450.000 ₫', price_weekend: '450.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', video_attachment_ids: '4731139233796457', description: 'Nệm 1m6' },
+        { room_id: 'DON-VD', room_name: 'Phòng View Đồi', max_guests: '2', total_units: '3', price_weekday: '600.000 ₫', price_weekend: '600.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', video_attachment_ids: '2846287169099804', description: 'Nệm 1m6' },
+        { room_id: 'DON-LUX', room_name: 'Phòng Luxury', max_guests: '2', total_units: '1', price_weekday: '750.000 ₫', price_weekend: '750.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2', video_attachment_ids: '1195035880152490', description: 'Lò sưởi, bồn tắm, nệm 1m6' },
+      ];
+      const sb = createHomestaySandbox({
+        now: '2026-12-22 21:26:00',
+        rooms: liveRooms,
+        bookings: [],
+        pricingRules: [
+          { rule_type: 'HOLIDAY', start_date: '2027-01-01', end_date: '2027-01-02', room_id: 'ALL', surcharge_type: 'PERCENT', value: '50', note: 'Tết Dương lịch' },
+        ],
+      });
+      setMessageDebounceMs(0);
+      const psid = 'sim_s16';
+      try {
+        // Turn 1: Ask room for 16/1 - 18/1 (2 guests) -> must quote 1-night price only
+        await handleIncomingCustomerMessage({
+          psid,
+          text: '1. Sáng 16/1 - Trưa 18/1\n2. 2 người',
+        });
+        const t1Texts = sb.getMessengerTexts(psid);
+        const t1Reply = t1Texts.join('\n');
+        assert(
+          /(450[.,]000|450k)/i.test(t1Reply) &&
+            /(600[.,]000|600k)/i.test(t1Reply) &&
+            /(750[.,]000|750k)/i.test(t1Reply),
+          `Turn 1 should quote 1-night prices (450k/600k/750k), got: ${t1Reply}`
+        );
+        assert(
+          !/(900[.,]000|1[.,]200[.,]000|1[.,]500[.,]000)/.test(t1Reply),
+          `Turn 1 MUST NOT quote multi-night totals before booking, got: ${t1Reply}`
+        );
+        assert(
+          !/(quá khứ|đã kiểm tra lịch phòng trống|các hạng phòng hiện sẵn sàng)/i.test(t1Reply),
+          `Turn 1 should stay natural & NOT complain about past date, got: ${t1Reply}`
+        );
+
+        // Turn 2: Ask video of Luxury -> send video, ask if they want to see another room (NO push to book)
+        const afterT1 = t1Texts.length;
+        await handleIncomingCustomerMessage({
+          psid,
+          text: 'Cho mình xin thêm hình view của phòng Luxury nhé',
+        });
+        const t2Texts = sb.getMessengerTexts(psid).slice(afterT1);
+        const t2Reply = t2Texts.join('\n');
+        assert(
+          sb.messengerLog.some((e) => e.payload?.message?.attachment?.type === 'video'),
+          'Turn 2 should send Luxury room video'
+        );
+        assert(
+          /(tham khảo thêm|xem thêm)/i.test(t2Reply),
+          `Turn 2 should ask if customer wants to view another room, got: ${t2Reply}`
+        );
+        assert(
+          !/(chốt đặt|chốt phòng|đặt phòng này luôn)/i.test(t2Reply),
+          `Turn 2 MUST NOT push to close/book right after video, got: ${t2Reply}`
+        );
+
+        // Turn 3: Confirm booking View Doi 16/1 - 18/1 -> auto-rolls to 2027, calculates 1.200.000đ total, 600.000đ deposit
+        const afterT2 = afterT1 + t2Texts.length;
+        await handleIncomingCustomerMessage({
+          psid,
+          text: 'Mình chốt Phòng View Đồi chiều 16/1 đến trưa 18/1 nhé. Tâm Nguyễn - 0945006413',
+        });
+        const t3Texts = sb.getMessengerTexts(psid).slice(afterT2);
+        const t3Reply = t3Texts.join('\n');
+        const bookings = sb.getTabObjects('BOOKINGS');
+        assert(bookings.length === 1, `Turn 3 should create 1 HOLD booking, got ${bookings.length}. Reply: ${t3Reply}`);
+        assert(String(bookings[0].check_in).startsWith('2027-01-16'), `Expected 2027-01-16, got ${bookings[0].check_in}`);
+        assert(String(bookings[0].check_out).startsWith('2027-01-18'), `Expected 2027-01-18, got ${bookings[0].check_out}`);
+        assert(parseVndAmount(bookings[0].total_amount) === 1200000, `Expected total 1200000, got ${bookings[0].total_amount}`);
+        assert(parseVndAmount(bookings[0].deposit_amount) === 600000, `Expected deposit 600000, got ${bookings[0].deposit_amount}`);
+        assert(!/quá khứ/i.test(t3Reply), `Turn 3 MUST NOT report past date: ${t3Reply}`);
+        return { turn1: t1Texts, turn2: t2Texts, turn3: t3Texts, booking: bookings[0] };
       } finally {
         sb.teardown();
       }
