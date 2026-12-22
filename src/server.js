@@ -24,6 +24,33 @@ import { handleIncomingCustomerMessage, pendingReceiptBookings } from './service
 import { getVnDateParts, parseVnDateTime, parseVndAmount } from './utils/availability.js';
 import { nowMs, nowDate } from './utils/clock.js';
 import { startHoldCleanupJob } from './jobs/cleanup.js';
+import {
+  classifyCommentTier,
+  DEFAULT_TIER2_DM_MESSAGE,
+  extractCommentEventsFromWebhook,
+} from './utils/tier2-classifier.js';
+
+const MAX_SENT_PRIVATE_REPLY_CACHE = 5000;
+const sentPrivateReplyCommentIds = new Set();
+
+function escapeHtmlSafe(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function markPrivateReplySent(key) {
+  if (sentPrivateReplyCommentIds.size >= MAX_SENT_PRIVATE_REPLY_CACHE) {
+    const first = sentPrivateReplyCommentIds.values().next().value;
+    if (first !== undefined) sentPrivateReplyCommentIds.delete(first);
+  }
+  sentPrivateReplyCommentIds.add(key);
+}
+
+function clearSentPrivateReplyCache() {
+  sentPrivateReplyCommentIds.clear();
+}
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -417,9 +444,7 @@ app.post('/internal/tier2-outreach', async (req, res) => {
   const commentId = String(body.comment_id || '').trim();
   const igUserId = String(body.ig_user_id || '').trim();
   const isLive = body.confirm_live === true;
-  const messageText =
-    String(body.message || '').trim() ||
-    'Dạ chào bạn 🤍 Tụi mình là SODA HOUSE Đà Lạt, thấy bạn đang quan tâm phòng/giá từ bài viết nên tụi mình chủ động nhắn tin hỗ trợ liền ạ. Bạn cho tụi mình xin ngày nhận - trả phòng và số lượng người để tụi mình kiểm tra phòng trống & báo giá chính xác ngay cho bạn nhé (hoặc gọi/Zalo quản lý 0583324447 ạ)!';
+  const messageText = String(body.message || '').trim() || DEFAULT_TIER2_DM_MESSAGE;
 
   if (platform === 'tiktok') {
     return res.status(200).json({
@@ -469,6 +494,18 @@ app.post('/internal/tier2-outreach', async (req, res) => {
     });
   }
 
+  const dedupKey = `${platform}:${commentId}`;
+  if (sentPrivateReplyCommentIds.has(dedupKey)) {
+    return res.status(200).json({
+      ok: true,
+      skipped: true,
+      reason: 'ALREADY_SENT_PRIVATE_REPLY',
+      platform,
+      comment_id: commentId,
+    });
+  }
+
+  markPrivateReplySent(dedupKey);
   try {
     const result = await sendPrivateReplyByCommentId({
       platform,
@@ -484,12 +521,16 @@ app.post('/internal/tier2-outreach', async (req, res) => {
       result,
     });
   } catch (err) {
+    const errMsg = String(err?.message || err);
+    if (!/already/i.test(errMsg)) {
+      sentPrivateReplyCommentIds.delete(dedupKey);
+    }
     return res.status(502).json({
       ok: false,
       mode: 'live',
       platform,
       comment_id: commentId,
-      error: String(err?.message || err),
+      error: errMsg,
     });
   }
 });
@@ -774,6 +815,91 @@ async function processSepayWebhook(payload) {
 }
 
 /**
+ * Option A: Auto-send Private Reply DM on Tier 2 comments (`feed` / `comments` webhook).
+ * Does NOT post public comments from Soda_chatbot; public reply is handled by care agents.
+ */
+async function handleCommentWebhookChanges(body) {
+  if (String(process.env.AUTO_TIER2_COMMENT_DM || 'true').trim().toLowerCase() === 'false') {
+    return { processed: 0, sent: 0, tier3: 0 };
+  }
+
+  const events = extractCommentEventsFromWebhook(body, {
+    pageId: process.env.FB_PAGE_ID || '',
+    igUserId: process.env.IG_USER_ID || DEFAULT_IG_USER_ID,
+  });
+  const managerChatId =
+    process.env.TELEGRAM_MANAGER_CHAT_ID ||
+    process.env.TELEGRAM_ADMIN_CHAT_ID ||
+    '-5307366345';
+
+  let sent = 0;
+  let tier3 = 0;
+
+  for (const ev of events) {
+    const { tier, matched } = classifyCommentTier(ev.text);
+    const dedupKey = `${ev.platform}:${ev.commentId}`;
+
+    if (tier === 'tier3') {
+      tier3 += 1;
+      if (process.env.TELEGRAM_BOT_TOKEN) {
+        await sendTelegramMessage(
+          managerChatId,
+          [
+            '🚨 <b>BÌNH LUẬN TẦNG 3 (KHÔNG TỰ ĐỘNG NHẮN)</b>',
+            `• Kênh: <b>${escapeHtmlSafe(ev.platform)}</b>`,
+            `• Khách: ${escapeHtmlSafe(ev.authorName || 'N/A')}`,
+            `• Comment ID: <code>${escapeHtmlSafe(ev.commentId)}</code>`,
+            `• Từ khóa: <code>${escapeHtmlSafe(matched || '')}</code>`,
+            `• Nội dung (UNTRUSTED): ${escapeHtmlSafe(String(ev.text).slice(0, 240))}`,
+          ].join('\n'),
+          { parseMode: 'HTML' }
+        ).catch((err) => {
+          console.warn('[CommentWebhook] Telegram Tier 3 alert failed:', err.message);
+        });
+      }
+      continue;
+    }
+
+    if (tier !== 'tier2') continue;
+    if (sentPrivateReplyCommentIds.has(dedupKey)) continue;
+
+    markPrivateReplySent(dedupKey);
+    try {
+      await sendPrivateReplyByCommentId({
+        platform: ev.platform,
+        commentId: ev.commentId,
+        text: DEFAULT_TIER2_DM_MESSAGE,
+      });
+      sent += 1;
+
+      if (process.env.TELEGRAM_BOT_TOKEN) {
+        await sendTelegramMessage(
+          managerChatId,
+          [
+            '💬 <b>TỰ ĐỘNG NHẮN TIN TẦNG 2 (PRIVATE REPLY)</b>',
+            `• Kênh: <b>${escapeHtmlSafe(ev.platform)}</b>`,
+            `• Khách: ${escapeHtmlSafe(ev.authorName || 'N/A')}`,
+            `• Comment ID: <code>${escapeHtmlSafe(ev.commentId)}</code>`,
+            `• Nội dung (UNTRUSTED): ${escapeHtmlSafe(String(ev.text).slice(0, 200))}`,
+          ].join('\n'),
+          { parseMode: 'HTML' }
+        ).catch((err) => {
+          console.warn('[CommentWebhook] Telegram Tier 2 alert failed:', err.message);
+        });
+      }
+    } catch (err) {
+      const errMsg = String(err?.message || err);
+      if (!/already/i.test(errMsg)) {
+        sentPrivateReplyCommentIds.delete(dedupKey);
+      }
+      console.error(`[CommentWebhook] Private Reply failed (${dedupKey}):`, errMsg);
+    }
+  }
+
+  return { processed: events.length, sent, tier3 };
+}
+
+/**
  * Asynchronous handler for Meta Page & Instagram webhook entries.
  */
 async function processMessengerWebhook(body) {
@@ -796,6 +922,8 @@ async function processMessengerWebhook(body) {
       });
     }
   }
+
+  await handleCommentWebhookChanges(body);
 }
 
 async function handleMessagingEvent(event, { channel = 'facebook' } = {}) {
@@ -841,4 +969,10 @@ if (isDirectRun) {
   });
 }
 
-export { app, processMessengerWebhook, processSepayWebhook };
+export {
+  app,
+  clearSentPrivateReplyCache,
+  handleCommentWebhookChanges,
+  processMessengerWebhook,
+  processSepayWebhook,
+};
