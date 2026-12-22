@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import 'dotenv/config';
@@ -85,6 +86,32 @@ function parseSyncSheetArg() {
   return process.argv.includes('--sync-sheet');
 }
 
+function parseForceReuploadArg() {
+  return process.argv.includes('--force-reupload');
+}
+
+async function computeFileSha256(filePath) {
+  const buf = await fs.readFile(filePath);
+  return {
+    hash: crypto.createHash('sha256').update(buf).digest('hex'),
+    buffer: buf,
+  };
+}
+
+async function loadUploadCache(cachePath) {
+  try {
+    const raw = await fs.readFile(cachePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveUploadCache(cachePath, cache) {
+  await fs.writeFile(cachePath, JSON.stringify(cache, null, 2), 'utf8');
+}
+
 function getDefaultGalleryName(roomId) {
   const upper = String(roomId || '').trim().toUpperCase();
   if (upper === 'SAN-THUONG') return 'Sân thượng SODA HOUSE';
@@ -151,6 +178,10 @@ async function main() {
   const rootDir = path.resolve(process.cwd(), 'room_images');
   const roomFilter = parseRoomFilterArg();
   const shouldSyncSheet = parseSyncSheetArg();
+  const forceReupload = parseForceReuploadArg();
+  const cachePath = path.join(rootDir, '.upload-cache.json');
+  const uploadCache = forceReupload ? {} : await loadUploadCache(cachePath);
+  let cacheDirty = false;
 
   let entries;
   try {
@@ -189,21 +220,47 @@ async function main() {
 
     console.log(`\n=== Uploading room: ${roomId} (${files.length} media) ===`);
     summary[roomId] = { image: [], video: [] };
+    const seenHashesInRoom = new Set();
 
     for (const file of files) {
       const fullPath = path.join(roomDir, file);
+      const ext = path.extname(file).toLowerCase();
+      const mediaType = getMediaType(ext);
       try {
-        const { mediaType, attachmentId } = await uploadReusableMedia(
+        const { hash } = await computeFileSha256(fullPath);
+        if (seenHashesInRoom.has(hash)) {
+          console.log(`  ⚠ Bỏ qua file trùng nội dung: ${file}`);
+          continue;
+        }
+        seenHashesInRoom.add(hash);
+
+        const cacheKey = `${mediaType}:${hash}`;
+        if (!forceReupload && uploadCache[cacheKey]) {
+          const cachedId = uploadCache[cacheKey];
+          console.log(`  ↺ [${mediaType}] ${file} -> dùng lại attachment_id cũ: ${cachedId}`);
+          summary[roomId][mediaType].push(cachedId);
+          continue;
+        }
+
+        const { attachmentId } = await uploadReusableMedia(
           pageId,
           accessToken,
           fullPath
         );
         console.log(`  ✔ [${mediaType}] ${file} -> attachment_id: ${attachmentId}`);
         summary[roomId][mediaType].push(attachmentId);
+        uploadCache[cacheKey] = attachmentId;
+        cacheDirty = true;
       } catch (err) {
         console.error(`  ✘ ${file} -> ${err.message}`);
       }
     }
+  }
+
+  if (cacheDirty) {
+    await saveUploadCache(cachePath, uploadCache).catch((err) => {
+      console.warn(`Không thể lưu cache upload (${cachePath}):`, err.message);
+    });
   }
 
   console.log('\n=== TỔNG HỢP ĐỂ DÁN VÀO GOOGLE SHEETS (tab ROOMS) ===');
