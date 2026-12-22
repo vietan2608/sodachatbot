@@ -27,6 +27,7 @@ import { startHoldCleanupJob } from './jobs/cleanup.js';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
+const DEFAULT_IG_USER_ID = '17841444851604259';
 
 // Capture rawBody for Meta X-Hub-Signature-256 verification
 app.use(
@@ -456,7 +457,7 @@ app.post('/internal/tier2-outreach', async (req, res) => {
   if (!isLive) {
     const targetId =
       platform === 'instagram'
-        ? igUserId || String(process.env.IG_USER_ID || '').trim()
+        ? igUserId || String(process.env.IG_USER_ID || DEFAULT_IG_USER_ID).trim()
         : String(process.env.FB_PAGE_ID || '').trim();
     return res.status(200).json({
       ok: true,
@@ -777,7 +778,7 @@ async function processSepayWebhook(payload) {
  */
 async function processMessengerWebhook(body) {
   const isInstagram = body?.object === 'instagram';
-  const configuredIgId = String(process.env.IG_USER_ID || '').trim();
+  const configuredIgId = String(process.env.IG_USER_ID || DEFAULT_IG_USER_ID).trim();
   const entries = Array.isArray(body?.entry) ? body.entry : [];
   for (const entry of entries) {
     const entryId = String(entry?.id || '').trim();

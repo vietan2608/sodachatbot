@@ -1,5 +1,6 @@
 const GRAPH_API_VERSION = 'v27.0';
 const GRAPH_API_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
+const DEFAULT_IG_USER_ID = '17841444851604259';
 
 let messengerTransport = null;
 
@@ -73,7 +74,7 @@ async function callSendApi(payload, { channel = 'facebook' } = {}) {
 
   if (channel === 'instagram') {
     const token = process.env.IG_ACCESS_TOKEN || getPageAccessToken();
-    const igUserId = String(process.env.IG_USER_ID || 'me').trim() || 'me';
+    const igUserId = String(process.env.IG_USER_ID || DEFAULT_IG_USER_ID).trim();
     const igPayload = { ...payload };
     delete igPayload.messaging_type;
     const url = `${GRAPH_API_BASE}/${encodeURIComponent(igUserId)}/messages?access_token=${encodeURIComponent(token)}`;
@@ -415,7 +416,7 @@ export async function sendPrivateReplyByCommentId({
 
   const targetId =
     normPlatform === 'instagram'
-      ? String(igUserId || process.env.IG_USER_ID || '').trim()
+      ? String(igUserId || process.env.IG_USER_ID || DEFAULT_IG_USER_ID).trim()
       : String(process.env.FB_PAGE_ID || 'me').trim() || 'me';
 
   if (normPlatform === 'instagram' && !targetId) {

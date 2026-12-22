@@ -131,7 +131,7 @@ async function main() {
   const isLive = args.confirmLive && !args.dryRun;
   const targetId =
     platform === 'instagram'
-      ? igUserId || String(process.env.IG_USER_ID || '').trim()
+      ? igUserId || String(process.env.IG_USER_ID || '17841444851604259').trim()
       : String(process.env.FB_PAGE_ID || '').trim();
 
   if (!isLive) {
