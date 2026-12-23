@@ -203,7 +203,7 @@ function buildSystemInstruction(psid) {
     `- Kênh khách đang nhắn: ${isInstagramRecipient(psid) ? 'Instagram DM' : 'Facebook Messenger'}`,
     '- Khi gọi tool `create_booking_and_qr` hoặc `request_human_support`, luôn truyền đúng `psid` này.',
     '- QUAN TRỌNG VỀ GIỌNG VĂN & ĐỊNH DẠNG: Tuân thủ tuyệt đối `persona_prompt.md` — xưng hô linh hoạt khớp theo cách khách xưng (anh/chị → em; mình/chưa rõ → em/tụi em gọi mình; cô/chú → con/cháu), KHÔNG dùng Markdown (`**`, `*`, `###`, `` ` ``), KHÔNG dùng từ ngữ mùi AI ("Vui lòng cung cấp", "Khả dụng", "Theo kiểm tra", "Dựa trên dữ liệu hệ thống", "Tuyệt vời!", "Xin lưu ý rằng"), tối đa 2 câu hỏi (`?`) mỗi lượt, có thể tách đúng 1 lần `||SPLIT||` khi có 2 luồng ý rõ ràng.',
-    '- QUY TẮC XỬ LÝ NGÀY NĂM KẾ TIẾP: Nếu khách nhắn ngày/tháng không ghi năm (ví dụ "16/1 - 18/1") mà ngày đó đã qua so với ngày hiện tại, LUÔN hiểu là ngày của **năm kế tiếp** (ví dụ đang tháng 12/2026 thì 16/1 - 18/1 là `2027-01-16` đến `2027-01-18`). TUYỆT ĐỐI KHÔNG bao giờ báo khách là "ngày nằm trong quá khứ".',
+    '- QUY TẮC XỬ LÝ NĂM KHI KHÔNG GHI NĂM: Nếu khách nhắn ngày/tháng không ghi năm: (1) Nếu ngày/tháng **chưa qua** so với hôm nay thì **GIỮ NGUYÊN năm hiện tại** (ví dụ đang ngày 22/12/2026 thì `27/12` PHẢI là `2026-12-27`, TUYỆT ĐỐI KHÔNG tự nhảy sang 2027); (2) CHỈ khi ngày/tháng **đã qua** so với hôm nay mới hiểu là **năm kế tiếp** (ví dụ đang tháng 12/2026 thì `16/1 - 18/1` là `2027-01-16` đến `2027-01-18`). TUYỆT ĐỐI KHÔNG bao giờ báo khách là "ngày nằm trong quá khứ".',
     '- ẨN MÃ PHÒNG NỘI BỘ (`room_id`): Khi trả lời tin nhắn của khách, TUYỆT ĐỐI KHÔNG hiển thị mã `room_id` (như `DON-TC`, `DON-VD`, `DON-LUX`, `DOI-3NG`, `DOI-4NG`, `CANH-QUAN`, `SAN-THUONG`). Chỉ gọi bằng tên hạng phòng (`room_name`, ví dụ: Phòng Tiêu Chuẩn, Phòng View Đồi, Phòng Luxury, Phòng Double Nhỏ, Phòng Double Lớn) hoặc gọi tự nhiên là "cảnh quan/sân thượng của home". Chỉ dùng `room_id` ngầm khi gọi hàm tool.',
     '- Khi khách hỏi phòng cho N người mà **TOÀN BỘ lịch sử trò chuyện (kể cả tin khách nhấn Reply) hoàn toàn chưa từng nhắc tới ngày/tháng nào**: KHÔNG hỏi vặn lại giờ check-in mới chịu kiểm tra. Hãy tạm kiểm tra hôm nay -> ngày mai (14:00 - 12:00) để gọi `check_availability` và báo **giá 1 đêm tham khảo** (ghi rõ là giá tham khảo theo đêm) trước.',
     '- QUY TẮC HIỂU ĐÚNG NGÀY KHÁCH HỎI & CẤM TỰ GÁN NGÀY HÔM NAY KHI CHỐT ĐƠN (CỰC KỲ QUAN TRỌNG):',
@@ -702,8 +702,18 @@ export async function toolCheckAvailability({
           String(r.room_id || '').toUpperCase().startsWith('DOI-')
         );
 
+        const bufferOnly = unavailableRooms.some((u) => Boolean(u.suggested_check_in));
+        const scopedMessage = bufferOnly
+          ? `Hạng phòng "${room_id}" KHÔNG HẾT PHÒNG mà chỉ vướng giờ dọn phòng sau khi khách trước trả phòng lúc 12:00 trưa (${unavailableRooms.map((u) => u.reason).join('; ')}). TUYỆT ĐỐI KHÔNG nói phòng đã kín lịch/hết phòng! Hãy giải thích rõ phòng vẫn còn trống, chỉ chưa kịp dọn xong ở khung giờ khách xin vào sớm, mời khách ghé gửi đồ trước rồi tầm 14:00 nhận phòng (hoặc tham khảo hạng phòng khác đang trống sẵn trong available_rooms).`
+          : `Hạng phòng "${room_id}" khách hỏi không còn đủ/đã hết trong ngày ${stayEval.insufficientDates.join(', ')}. BẮT BUỘC báo rõ hạng phòng này đã hết/không đủ trước, sau đó mới gợi ý các phương án phòng khác trong available_rooms.`;
+        const quoteFilter = filterRoomsForGuestQuote(alternativeRooms, {
+          guestCount,
+          roomsNeeded,
+          roomQuery: '',
+        });
+
         console.log(
-          `[AI] check_availability(${check_in} -> ${check_out}, guests=${guestCount}, rooms_needed=${roomsNeeded}, room_id=${room_id}) => REQUESTED_UNAVAILABLE(${JSON.stringify(stayEval.insufficientDates)}), alternatives=${alternativeRooms.length}`
+          `[AI] check_availability(${check_in} -> ${check_out}, guests=${guestCount}, rooms_needed=${roomsNeeded}, room_id=${room_id}) => ${bufferOnly ? 'CLEANING_BUFFER' : 'REQUESTED_UNAVAILABLE'}(${JSON.stringify(stayEval.insufficientDates)}), alternatives=${alternativeRooms.length}`
         );
 
         return {
@@ -714,6 +724,7 @@ export async function toolCheckAvailability({
           available_count: alternativeRooms.length,
           requested_room_query: room_id,
           requested_room_unavailable: true,
+          requested_room_cleaning_buffer_only: bufferOnly,
           requested_room_insufficient_dates: stayEval.insufficientDates,
           insufficient_for_full_stay: false,
           double_rooms_available: availableDoubleRooms.length > 0,
@@ -722,9 +733,10 @@ export async function toolCheckAvailability({
           can_combine_rooms: wholeEval.effectiveContinuousCapacity >= guestCount,
           per_night_summary: perNightReport,
           available_rooms: alternativeRooms,
+          rooms_to_quote: quoteFilter.roomsToQuote,
           unavailable_rooms: wholeUnavailable,
           surcharge_policies: surchargePolicies,
-          message: `Hạng phòng "${room_id}" khách hỏi không còn đủ/đã hết trong ngày ${stayEval.insufficientDates.join(', ')}. BẮT BUỘC báo rõ hạng phòng này đã hết/không đủ trước, sau đó mới gợi ý các phương án phòng khác trong available_rooms.`,
+          message: scopedMessage,
         };
       }
     }
@@ -1680,6 +1692,201 @@ export async function ensureConversationHistoryHydrated(
   console.log(`[AI] Hydrated ${filtered.length} recent thread messages for PSID ${key}`);
 }
 
+const BANNED_AI_PHRASES_RE = [
+  /tôi có thể giúp gì/i,
+  /cảm ơn bạn đã liên hệ/i,
+  /tuyệt vời!/i,
+  /lựa chọn xuất sắc/i,
+  /câu hỏi rất hay/i,
+  /dựa trên hệ thống/i,
+  /dựa trên dữ liệu/i,
+  /theo kiểm tra/i,
+  /(?:không\s+)?khả dụng/i,
+  /vui lòng cung cấp/i,
+  /xin lưu ý rằng/i,
+  /các hạng phòng hiện sẵn sàng/i,
+  /cụ thể như sau/i,
+  /đảm bảo sự công bằng/i,
+  /tất cả khách hàng/i,
+  /thơ mộng/i,
+  /làm thủ tục/i,
+  /họ tên đầy đủ/i,
+  /số điện thoại liên hệ/i,
+];
+
+const FAR_LANDMARK_RE =
+  '(?:cầu đất|đồi chè|trại mát|langbiang|chợ đêm|quảng trường|đa phú|hồ xuân hương)';
+
+/**
+ * Fast rule-based self-check before sending a draft reply to Messenger.
+ * Returns an array of structured violation descriptors (empty = clean).
+ */
+export function detectReplyViolations(userMessage, draftReply, { recentUserContext = '' } = {}) {
+  const reply = String(draftReply || '');
+  const replyLower = reply.toLowerCase();
+  const ctxNorm = normalizeViText(`${recentUserContext || ''} ${userMessage || ''}`);
+  const violations = [];
+
+  // 1. Markdown, tables, numbered lists, or excessive ||SPLIT||
+  const numberedLines = reply.match(/^[ \t]*[1-9]\.[ \t]+\p{L}/gmu) || [];
+  const splitCount = (reply.match(/\|\|\s*SPLIT\s*(?:\|\|)?/gi) || []).length;
+  if (/\*\*|###|`|\|[-:\s]{3,}\|/.test(reply) || numberedLines.length >= 2 || splitCount > 1) {
+    violations.push({
+      code: 'MARKDOWN_OR_NUMBERED_LIST',
+      detail: 'Chứa ký tự Markdown (**, ###, backtick, bảng), danh sách đánh số 1. 2. 3., hoặc quá 1 dấu ||SPLIT||.',
+    });
+  }
+
+  // 2. Banned robotic/AI phrases
+  for (const re of BANNED_AI_PHRASES_RE) {
+    const m = reply.match(re);
+    if (m) {
+      violations.push({
+        code: 'BANNED_AI_PHRASE',
+        detail: `Chứa cụm từ máy móc bị cấm: "${m[0]}".`,
+      });
+      break;
+    }
+  }
+
+  // 2b. Rigid bullet-list room price dump (prefers natural inline sentence on Messenger)
+  const roomBulletLines = reply.match(/^[ \t]*[-•]\s*Phòng\s+/gmi) || [];
+  if (roomBulletLines.length >= 2) {
+    violations.push({
+      code: 'RIGID_PRICE_BULLETS',
+      detail: 'Liệt kê giá phòng bằng nhiều dòng gạch đầu dòng cứng nhắc kiểu bot; hãy viết nối mềm mại tự nhiên trong 1 câu trò chuyện (vd: "bên em còn Phòng Tiêu Chuẩn 450k, Phòng View Đồi 600k với Phòng Luxury 750k một đêm nha").',
+    });
+  }
+
+  // 3. Spatial conflation ("Cầu Đất bên em", merging Cầu Đất road with homestay car alley)
+  const landmarkOwnerRe = new RegExp(`${FAR_LANDMARK_RE}\\s+(?:bên em|nhà em|tụi em)`, 'i');
+  const landmarkCarConflationRe = new RegExp(
+    `(?:đường|đoạn đường|hẻm)[^.!?\\n]{0,35}${FAR_LANDMARK_RE}[^.!?\\n]{0,60}(?:ô tô|4-7 chỗ|7 chỗ|16 chỗ|vào tới cửa|tận cửa)`,
+    'i'
+  );
+  if (landmarkOwnerRe.test(reply) || landmarkCarConflationRe.test(reply)) {
+    violations.push({
+      code: 'SPATIAL_CONFLATION',
+      detail: 'Gộp sai địa danh công cộng ở xa (Cầu Đất, Langbiang, Chợ Đêm...) với hẻm/đường trước cửa homestay hoặc gắn "bên em" sau địa danh xa.',
+    });
+  }
+
+  // 4. Unsolicited or logically forced transport mentions
+  const askedCarOrAlley =
+    /\b(o to|oto|xe hoi|xe gia dinh|xe rieng|4 cho|7 cho|16 cho|dau xe|do xe|bai xe|hem|duong vao|duong di|xe vao)\b/.test(
+      ctxNorm
+    );
+  const askedMotorbikeOrTransit =
+    /\b(xe may|thue xe|phuong tien|di lai|di chuyen|xe khach|may bay|san bay|ben xe|phuong trang|taxi|grab|di bang gi)\b/.test(
+      ctxNorm
+    );
+  const mentionsCarAlley =
+    /(?:ô tô\s*(?:4\s*[-–]\s*7|4|7|16)\s*chỗ|ô tô\s+(?:vào|đậu|đỗ|chạy)|xe\s+(?:4\s*[-–]\s*7|7|16)\s*chỗ\s+(?:vào|đậu|đỗ|chạy)|hẻm\s*17\b[^.!?\n]{0,30}ô tô)/i.test(
+      replyLower
+    );
+  const mentionsMotorbikeRental = /thuê xe máy/i.test(replyLower);
+
+  const sentences = reply.split(/[.!?\n]+/).filter((s) => s.trim());
+  const mixedInSameSentence = sentences.some(
+    (s) => /(?:ô tô|4\s*[-–]\s*7\s*chỗ|7\s*chỗ|16\s*chỗ|vào tới cửa)/i.test(s) && /thuê xe máy/i.test(s)
+  );
+
+  if (mentionsCarAlley && !askedCarOrAlley) {
+    violations.push({
+      code: 'UNSOLICITED_CAR_MENTION',
+      detail: 'Khách chưa hỏi đường vào/hẻm/bãi đỗ hay ô tô nhưng lại tự nhắc chuyện ô tô vào tới cửa.',
+    });
+  }
+  if (mentionsMotorbikeRental && !askedMotorbikeOrTransit) {
+    violations.push({
+      code: 'UNSOLICITED_MOTORBIKE_MENTION',
+      detail: 'Khách chưa hỏi phương tiện đi lại nhưng lại tự mời thuê xe máy.',
+    });
+  }
+  if (mixedInSameSentence && !(askedCarOrAlley && askedMotorbikeOrTransit)) {
+    violations.push({
+      code: 'MIXED_TRANSPORT_CLAUSE',
+      detail: 'Ghép cưỡng bức chuyện ô tô vào tới cửa và thuê xe máy đi lại trong cùng một câu.',
+    });
+  }
+
+  // 5. Too many questions in one turn (> 2 '?')
+  const questionCount = (reply.match(/\?/g) || []).length;
+  if (questionCount > 2) {
+    violations.push({
+      code: 'TOO_MANY_QUESTIONS',
+      detail: `Chứa ${questionCount} câu hỏi (?) trong cùng 1 lượt (tối đa 2 câu hỏi).`,
+    });
+  }
+
+  return violations;
+}
+
+/**
+ * Self-check and perform at most 1 fast silent rewrite if the draft reply violates
+ * natural-tone, formatting, spatial-logic, or trigger-based mention rules.
+ */
+export async function verifyAndPolishReply(
+  userMessage,
+  draftReply,
+  { recentUserContext = '', systemInstruction = '' } = {},
+  rewriteFn = null
+) {
+  const cleanDraft = String(draftReply || '').trim();
+  if (!cleanDraft) return { text: '', violations: [], rewritten: false };
+
+  const violations = detectReplyViolations(userMessage, cleanDraft, { recentUserContext });
+  if (violations.length === 0) {
+    return { text: cleanDraft, violations: [], rewritten: false };
+  }
+
+  const issueList = violations.map((v) => `- [${v.code}] ${v.detail}`).join('\n');
+  const polishPrompt = [
+    'Hãy viết lại tin nhắn nháp của lễ tân SODA HOUSE Đà Lạt dưới đây để khắc phục toàn bộ lỗi:',
+    issueList,
+    '',
+    'YÊU CẦU BẮT BUỘC KHI VIẾT LẠI:',
+    '- Giữ nguyên 100% số liệu nghiệp vụ đúng đã có trong nháp (tên phòng, ngày tháng, giá tiền, phụ thu, tổng tiền, tiền cọc, số TK, nội dung chuyển khoản, hạn giữ chỗ 30 phút).',
+    '- KHÔNG thêm thông tin xe cộ/bãi đỗ/thuê xe máy nếu khách không hỏi.',
+    '- KHÔNG gắn "bên em" sau địa danh công cộng ở xa (Cầu Đất, Langbiang, Chợ Đêm...).',
+    '- KHÔNG dùng Markdown (**, ###, backtick) hay danh sách đánh số 1. 2. 3.; tối đa 2 dấu ?; tối đa 1 dấu ||SPLIT|| đứng riêng 1 dòng nếu cần tách 2 bong bóng ngắn.',
+    '- Bắt đúng đại từ khách dùng, văn phong tự nhiên gọn gàng như người Đà Lạt nhắn Messenger.',
+    '- CHỈ trả về đúng nội dung tin nhắn sau khi sửa, không giải thích gì thêm.',
+    '',
+    `Tin nhắn khách vừa gửi: "${String(userMessage || '').slice(0, 500)}"`,
+    `Bản nháp cần sửa:\n${cleanDraft}`,
+  ].join('\n');
+
+  try {
+    let rewritten = '';
+    if (typeof rewriteFn === 'function') {
+      rewritten = String((await rewriteFn(polishPrompt, violations)) || '').trim();
+    } else {
+      const ai = getGenAI();
+      const model = getGeminiModel();
+      const res = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts: [{ text: polishPrompt }] }],
+        config: {
+          ...(systemInstruction ? { systemInstruction } : {}),
+        },
+      });
+      rewritten = String(res.text || '').trim();
+    }
+
+    if (rewritten) {
+      console.log(
+        `[AI] verifyAndPolishReply fixed ${violations.map((v) => v.code).join(', ')}`
+      );
+      return { text: rewritten, violations, rewritten: true };
+    }
+  } catch (err) {
+    console.warn('[AI] verifyAndPolishReply failed, keeping draft:', err.message);
+  }
+
+  return { text: cleanDraft, violations, rewritten: false };
+}
+
 /**
  * Main entry point for incoming Facebook Messenger customer messages.
  */
@@ -1836,11 +2043,22 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
     }
 
     if (finalReplyText) {
+      const recentUserContext = (conversationHistory.get(psid) || [])
+        .filter((e) => e.role === 'user')
+        .slice(-6)
+        .map((e) => (e.parts || []).map((p) => p.text || '').join(' '))
+        .join(' ');
+      const polished = await verifyAndPolishReply(userText, finalReplyText, {
+        recentUserContext,
+        systemInstruction,
+      });
+      const replyToSend = polished.text || finalReplyText;
+
       appendHistory(psid, {
         role: 'model',
-        parts: [{ text: finalReplyText }],
+        parts: [{ text: replyToSend }],
       });
-      await sendNaturalMessengerReply(psid, finalReplyText);
+      await sendNaturalMessengerReply(psid, replyToSend);
     }
   });
 }

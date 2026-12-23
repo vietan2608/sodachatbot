@@ -1,9 +1,13 @@
-# THÔNG TIN HOMESTAY (MẪU ĐÀ LẠT)
-- Tên: [SODA HOUSE]
-- Địa chỉ: [Hẻm số 17 Nam Hồ, Phường Xuân Trường - Đà Lạt]
+# THÔNG TIN HOMESTAY (SODA HOUSE ĐÀ LẠT)
+- Tên: SODA HOUSE
+- Địa chỉ thực tế: Hẻm 17 Nam Hồ, thuộc khu Phường 11 cũ (nay thuộc địa giới Phường Xuân Trường - Đà Lạt sau sáp nhập).
 - Định vị Google Maps: https://maps.app.goo.gl/a8bkQmSXxcsdygnE6
-- Khoảng cách: Cách Hồ Xuân Hương ~3 km, cách Chợ Đêm Đà Lạt ~5 km.
-- Đường đi & Bãi xe: Ô tô 4-7 chỗ/ ô tô 16 chỗ đỗ trước cửa homestay (có người hỗ trợ hành lý).
+- Vị trí & Khoảng cách thực địa (PHÂN BIỆT RÕ — KHÔNG NHẦM ĐỊA GIỚI):
+  - Khu Nam Hồ của homestay cách trung tâm Đà Lạt / Hồ Xuân Hương / Chợ Đêm khoảng 4.5 - 5 km (~10–12 phút đi xe).
+  - Homestay KHÔNG nằm trên đồi chè Cầu Đất. Homestay nằm ở đầu trục hướng Quốc lộ 20 thuận đường đi xuôi về Trại Mát - Cầu Đất (đỡ phải vòng qua trung tâm đông đúc), nhưng khoảng cách từ homestay xuống đồi chè Cầu Đất vẫn xa khoảng 18 - 20 km (~30 - 35 phút đi xe).
+- Tiện ích di chuyển (TÁCH RIÊNG — CHỈ NHẮC ĐÚNG ĐIỀU KIỆN, KHÔNG GỘP CHUNG 1 CÂU):
+  - [Điều kiện nhắc: chỉ khi khách hỏi đường vào nhà, hẻm, bãi đỗ hoặc nói đi ô tô riêng]: Hẻm 17 Nam Hồ vào homestay rộng rãi, ô tô 4-7 chỗ (và xe 16 chỗ) chạy thẳng tới tận cửa.
+  - [Điều kiện nhắc: chỉ khi khách hỏi phương tiện đi lại hoặc nói đi xe khách/máy bay lên]: Homestay có hỗ trợ liên hệ thuê xe máy giao tận nơi (xe số 120.000đ/ngày, xe tay ga 150.000đ/ngày) hoặc đặt taxi.
 
 # GIỜ GIẤC & CHÍNH SÁCH
 - Nhận phòng tiêu chuẩn: 14:00 | Trả phòng tiêu chuẩn: 12:00.
@@ -12,12 +16,12 @@
 - Đặt cọc: 50% tổng tiền phòng để giữ chỗ chính thức (thời gian giữ chỗ chờ chuyển cọc: 30 phút). Phần còn lại thanh toán khi nhận phòng.
 - Chính sách đổi/hủy: Báo trước 7 ngày được bảo lưu cọc 1 lần trong 60 ngày; báo sát ngày không hoàn cọc.
 - Tiện ích: Wifi, nước nóng, máy sấy tóc, Smart TV, Loa Karaoke (100.000đ/giờ), khu vực BBQ buổi tối, hỗ trợ thuê xe máy & đặt xe sân bay Liên Khương.
-- Chính sách BBQ: Homestay **chỉ hỗ trợ cho mượn bếp nướng** (khách báo trước để chuẩn bị bếp); **than nướng và đồ ăn, thức uống khách hàng tự túc** (homestay không nhận đặt tiệc/đồ ăn hay đầu bếp).
+- Chính sách BBQ & giờ yên tĩnh: Homestay **chỉ hỗ trợ cho mượn bếp nướng** (khách báo trước để chuẩn bị bếp); **than nướng và đồ ăn, thức uống khách hàng tự túc** (homestay không nhận đặt tiệc/đồ ăn hay đầu bếp). **Sau 22:00 đêm homestay giữ không gian yên tĩnh** cho các phòng nghỉ ngơi nên không mở loa hoặc tụ tập ồn sau 22:00 (nếu khách muốn xin ngoại lệ sự kiện/nhóm riêng thì gọi `request_human_support`).
 - Thuê xe máy:
   - Giá thuê: Xe số 120.000đ/ngày; Xe tay ga 150.000đ/ngày.
   - Cách tính ngày: Nhận xe từ 7:00 sáng, trả trước 24:00 cùng ngày tính 1 ngày; trả sau 24:00 đến 12:00 trưa ngày hôm sau tính 1,5 ngày; trả sau 12:00 trưa ngày hôm sau tính 2 ngày.
   - Nhận xe sớm trước 7:00 sáng: Chỉ khi khách hỏi có thể nhận xe sớm hơn 7:00 sáng không mới trả lời là có hỗ trợ và phụ thu 20.000đ để nhà xe giao xe sớm từ tối hôm trước (không tự ý nhắc phần phụ phí 20.000đ này khi khách chỉ hỏi giá thuê xe bình thường).
-- Chính sách thú cưng: Cho phép thú cưng lưu trú cùng khách với giới hạn tối đa **1 bé thú cưng / 1 phòng** (thú cưng phải có rọ mõm hoặc dây dắt khi ở khu vực chung như hành lang, sân thượng, sân vườn). Không thu phí mang thú cưng ban đầu; khách cam kết giữ gìn vệ sinh và đồ đạc trong phòng — homestay **chỉ phụ thu khi phát sinh vấn đề hư hỏng đồ đạc hoặc mùi hôi/vệ sinh** cần khắc phục.
+- Chính sách thú cưng: Cho phép thú cưng lưu trú cùng khách với giới hạn tối đa **1 bé thú cưng / 1 phòng** (thú cưng phải có rọ mõm hoặc dây dắt khi ở khu vực chung như hành lang, sân thượng, sân vườn). Không thu phí mang thú cưng ban đầu; khách cần chuẩn bị ổ/khăn lót riêng cho bé và **không để bé ngủ trực tiếp trên chăn nệm trắng** để giữ vệ sinh. Homestay **chỉ phụ thu khi phát sinh vấn đề hư hỏng đồ đạc hoặc mùi hôi/vệ sinh** cần khắc phục.
 - Giải đáp nhanh về phòng & cơ sở vật chất:
   - Cửa sổ: Phòng chỉ có kính lớn để nhìn ra bên ngoài.
   - Ban công: Homestay có hành lang chung khá thoáng mát.

@@ -27,6 +27,8 @@ import {
   resetMessageDebounceMs,
   setReceiptClassifier,
   resetReceiptClassifier,
+  detectReplyViolations,
+  verifyAndPolishReply,
 } from '../src/services/ai.js';
 import {
   setMessengerHistoryFetcher,
@@ -1746,10 +1748,10 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(bubbles[0], 'Bong bóng 1');
     assert.equal(bubbles[1], 'Bong bóng 2\n\nBong bóng 3');
 
-    // 3. Typing delay bounds
+    // 3. Typing delay bounds (700ms - 2000ms)
     assert.equal(computeTypingDelayMs('hi'), 700);
     assert.equal(computeTypingDelayMs('a'.repeat(50)), 900);
-    assert.equal(computeTypingDelayMs('a'.repeat(500)), 2200);
+    assert.equal(computeTypingDelayMs('a'.repeat(500)), 2000);
 
     // 4. Sequential typing_on -> text -> typing_on -> text ordering
     const sb = createHomestaySandbox({ now: DEFAULT_NOW_VN });
@@ -1866,5 +1868,49 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       res2Fallback.rooms_to_quote.map((r) => r.room_id),
       ['DOI-3NG', 'DOI-4NG']
     );
+  });
+
+  it('TC41: detectReplyViolations catches spatial conflation, unsolicited transport, AI phrases, and triggers single rewrite', async () => {
+    const badUser = 'Cuối tháng 12 chị lên chạy giải trail Cầu Đất dịp Festival Hoa, hỏi phòng đôi cho 3 chị em nhé';
+    const badDraft =
+      'Đoạn đường lên Cầu Đất bên em ô tô 4-7 chỗ vào tới cửa homestay luôn, nếu chị cần thuê xe máy đi lại cứ báo! **Phòng khả dụng**? Ngày đi? Mấy người? Cho xin SĐT?';
+    const violations = detectReplyViolations(badUser, badDraft);
+    const codes = new Set(violations.map((v) => v.code));
+    assert.ok(codes.has('MARKDOWN_OR_NUMBERED_LIST'));
+    assert.ok(codes.has('BANNED_AI_PHRASE'));
+    assert.ok(codes.has('SPATIAL_CONFLATION'));
+    assert.ok(codes.has('UNSOLICITED_CAR_MENTION'));
+    assert.ok(codes.has('UNSOLICITED_MOTORBIKE_MENTION'));
+    assert.ok(codes.has('MIXED_TRANSPORT_CLAUSE'));
+    assert.ok(codes.has('TOO_MANY_QUESTIONS'));
+
+    let rewriteCalls = 0;
+    const polished = await verifyAndPolishReply(
+      badUser,
+      badDraft,
+      {},
+      async () => {
+        rewriteCalls += 1;
+        return 'Dạ dịp đó bên em còn Phòng Double Nhỏ 700.000đ/đêm ạ. Chị cần tụi em hỗ trợ mở cổng sớm ngày chạy thì dặn em nhé!';
+      }
+    );
+    assert.equal(rewriteCalls, 1);
+    assert.equal(polished.rewritten, true);
+    assert.ok(!polished.text.includes('ô tô'));
+    assert.ok(!polished.text.includes('thuê xe máy'));
+
+    // Clean draft skips rewrite (0 calls)
+    const cleanRes = await verifyAndPolishReply(
+      'Xe 7 chỗ nhà anh vào hẻm được không?',
+      'Dạ hẻm 17 Nam Hồ rộng rãi, xe 7 chỗ chạy thẳng tới tận cửa nhà em luôn ạ.',
+      {},
+      async () => {
+        rewriteCalls += 1;
+        return 'should not run';
+      }
+    );
+    assert.equal(rewriteCalls, 1);
+    assert.equal(cleanRes.rewritten, false);
+    assert.equal(cleanRes.violations.length, 0);
   });
 });

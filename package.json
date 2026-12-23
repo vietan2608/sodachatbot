@@ -12,6 +12,7 @@
     "test:engine": "node --test tests/booking-engine.test.js",
     "test:sim": "node scripts/simulate-conversations.js",
     "test:tone": "node scripts/test-human-tone.js",
+    "test:human-loop": "node scripts/human-likeness-loop.js",
     "upload-images": "node scripts/upload-room-images.js"
   },
   "dependencies": {

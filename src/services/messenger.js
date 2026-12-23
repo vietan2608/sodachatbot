@@ -20,10 +20,11 @@ export function setTypingSimulationEnabled(enabled) {
 export function sanitizeMessengerText(text) {
   return String(text ?? '')
     .replace(/\r\n/g, '\n')
-    .replace(/\|\|\s*SPLIT\s*\|\|/gi, '\n\n')
+    .replace(/\|\|\s*SPLIT\s*(?:\|\|)?/gi, '\n\n')
     .replace(/```/g, '')
     .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
     .replace(/^[ \t]*\*[ \t]+/gm, '- ')
+    .replace(/^[ \t]*[1-9]\.[ \t]+(?=\p{L})/gmu, '- ')
     .replace(/\*\*(.*?)\*\*/gs, '$1')
     .replace(/__(.*?)__/gs, '$1')
     .replace(/\*\*/g, '')
@@ -36,11 +37,11 @@ export function sanitizeMessengerText(text) {
 }
 
 /**
- * Split a model reply on `||SPLIT||` into at most 2 clean, non-empty Messenger bubbles.
+ * Split a model reply on `||SPLIT||` (or malformed `||SPLIT`) into at most 2 clean Messenger bubbles.
  */
 export function splitMessengerBubbles(rawText) {
   const rawParts = String(rawText ?? '')
-    .split(/\|\|\s*SPLIT\s*\|\|/i)
+    .split(/\|\|\s*SPLIT\s*(?:\|\|)?/i)
     .map((part) => sanitizeMessengerText(part))
     .filter(Boolean);
 
@@ -49,11 +50,11 @@ export function splitMessengerBubbles(rawText) {
 }
 
 /**
- * Natural human typing delay scaled by message length, clamped to [700ms, 2200ms].
+ * Natural human typing delay scaled by message length, clamped to [700ms, 2000ms].
  */
 export function computeTypingDelayMs(text) {
   const len = String(text ?? '').length;
-  return Math.min(Math.max(len * 18, 700), 2200);
+  return Math.min(Math.max(len * 18, 700), 2000);
 }
 
 export function setMessengerTransport(fn) {
