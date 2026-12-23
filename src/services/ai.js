@@ -41,6 +41,14 @@ import {
   normalizeViText,
 } from '../utils/availability.js';
 import { nowMs, nowDate } from '../utils/clock.js';
+import {
+  setDepositConfirmHistoryRecorder,
+  setDepositConfirmPsidLock,
+  clearPendingDepositConfirmations,
+  hasPendingDepositConfirmation,
+  hasSentDepositConfirmation,
+  bumpPendingDepositConfirmationAfterReceipt,
+} from './deposit-confirm.js';
 
 const DEFAULT_MESSAGE_DEBOUNCE_MS = 2500;
 const DEFAULT_MAX_DEBOUNCE_MS = 6000;
@@ -102,6 +110,7 @@ export function clearConversationState() {
   conversationHistory.clear();
   pendingReceiptBookings.clear();
   recentReceiptAckAt.clear();
+  clearPendingDepositConfirmations();
   for (const bucket of pendingDebounces.values()) {
     if (bucket.timer) clearTimeout(bucket.timer);
   }
@@ -1373,6 +1382,21 @@ export async function isBotPausedForCustomer(psid) {
   }
 }
 
+const DEFAULT_RECEIPT_ACK_TEXT =
+  'Dạ em nhận được ảnh bill mình gửi rồi nha, em chuyển quản lý kiểm tra ngân hàng ít phút rồi nhắn xác nhận giữ phòng ngay cho mình nhé ☕';
+
+function isBookingCreatedWithin24h(booking) {
+  const refStr = booking?.created_at || booking?.updated_at || '';
+  if (!refStr) return false;
+  try {
+    const refMs = parseVnDateTime(refStr);
+    const diff = nowMs() - refMs;
+    return diff >= 0 && diff <= 24 * 60 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+
 async function forwardReceiptImageToTelegram(psid, imageUrl, captionText = '') {
   console.log(`[AI] Forwarding verified payment receipt to Telegram for PSID ${psid}`);
   const managerChatId =
@@ -1385,25 +1409,50 @@ async function forwardReceiptImageToTelegram(psid, imageUrl, captionText = '') {
     getBookings().catch(() => []),
   ]);
 
-  // Tìm đơn HOLD gần nhất của khách để gắn nút duyệt nhanh nếu có
-  const latestHold = bookings
-    .filter(
-      (b) =>
-        String(b.psid).trim() === String(psid).trim() &&
-        String(b.status).trim().toUpperCase() === 'HOLD'
-    )
+  const customerBookings = bookings.filter(
+    (b) => String(b.psid).trim() === String(psid).trim()
+  );
+
+  // Trường hợp 1: Đơn HOLD gần nhất -> gửi kèm nút duyệt nhanh như cũ
+  const latestHold = customerBookings
+    .filter((b) => String(b.status).trim().toUpperCase() === 'HOLD')
     .pop();
+
+  // Trường hợp 2: Đơn CONFIRMED đang trong thời gian chờ 1 phút gửi tin xác nhận cọc
+  const pendingConfirmed = !latestHold
+    ? customerBookings
+        .filter(
+          (b) =>
+            String(b.status).trim().toUpperCase() === 'CONFIRMED' &&
+            hasPendingDepositConfirmation(b)
+        )
+        .pop()
+    : null;
+
+  // Trường hợp 3: Đơn CONFIRMED đã gửi tin xác nhận trước đó (hoặc vừa tạo/chốt trong 24h)
+  const alreadyConfirmed =
+    !latestHold && !pendingConfirmed
+      ? customerBookings
+          .filter(
+            (b) =>
+              String(b.status).trim().toUpperCase() === 'CONFIRMED' &&
+              (hasSentDepositConfirmation(b) || isBookingCreatedWithin24h(b))
+          )
+          .pop()
+      : null;
+
+  const targetBooking = latestHold || pendingConfirmed || alreadyConfirmed || null;
 
   const displayName =
     customer?.name ||
     customer?.customer_name ||
-    latestHold?.customer_name ||
-    latestHold?.guest_name ||
+    targetBooking?.customer_name ||
+    targetBooking?.guest_name ||
     'Chưa rõ';
   const displayPhone =
     customer?.phone ||
-    latestHold?.phone ||
-    latestHold?.guest_phone ||
+    targetBooking?.phone ||
+    targetBooking?.guest_phone ||
     'Chưa có';
 
   const lines = [
@@ -1412,8 +1461,15 @@ async function forwardReceiptImageToTelegram(psid, imageUrl, captionText = '') {
     `• Tên khách: ${escapeHtml(displayName)}`,
     `• SĐT: <code>${escapeHtml(displayPhone)}</code>`,
   ];
+
+  let receiptCase = 'HOLD';
+  let bookingId = '';
+  let ackText = DEFAULT_RECEIPT_ACK_TEXT;
+  let inlineKeyboard;
+
   if (latestHold) {
-    pendingReceiptBookings.add(String(latestHold.booking_id).trim());
+    bookingId = String(latestHold.booking_id).trim();
+    pendingReceiptBookings.add(bookingId);
     const existingNotes = String(latestHold.note || latestHold.notes || '').trim();
     if (!existingNotes.includes('[CHO_DUYET_BIEN_LAI]')) {
       const updatedNotes = existingNotes
@@ -1427,28 +1483,58 @@ async function forwardReceiptImageToTelegram(psid, imageUrl, captionText = '') {
       });
     }
     lines.push(
-      `• Đơn đang giữ chỗ: <code>${escapeHtml(latestHold.booking_id)}</code> (Cọc: ${formatVnd(latestHold.deposit_amount)})`
+      `• Đơn đang giữ chỗ: <code>${escapeHtml(bookingId)}</code> (Cọc: ${formatVnd(latestHold.deposit_amount)})`
     );
+    if (captionText) {
+      lines.push(`• Tin nhắn kèm: ${escapeHtml(captionText)}`);
+    }
+    lines.push(`⚠️ <i>Vui lòng kiểm tra app ngân hàng rồi bấm nút Xác nhận bên dưới!</i>`);
+    inlineKeyboard = [
+      [
+        {
+          text: '✅ Đã nhận cọc (Chốt)',
+          callback_data: `confirm:${bookingId}`,
+        },
+        {
+          text: '❌ Hủy / Nhả phòng',
+          callback_data: `cancel:${bookingId}`,
+        },
+      ],
+    ];
+  } else if (pendingConfirmed) {
+    receiptCase = 'CONFIRMED_PENDING_NOTICE';
+    bookingId = String(pendingConfirmed.booking_id).trim();
+    await bumpPendingDepositConfirmationAfterReceipt(bookingId);
+    lines.push(
+      `• Đơn đã khớp cọc: <code>${escapeHtml(bookingId)}</code> (Cọc: ${formatVnd(pendingConfirmed.deposit_amount)})`
+    );
+    if (captionText) {
+      lines.push(`• Tin nhắn kèm: ${escapeHtml(captionText)}`);
+    }
+    lines.push(
+      `✅ <i>Đơn này đã được khớp cọc trước đó — hệ thống sẽ tự gửi tin xác nhận cho khách sau 1 phút (không cần bấm duyệt lại).</i>`
+    );
+    ackText = DEFAULT_RECEIPT_ACK_TEXT;
+  } else if (alreadyConfirmed) {
+    receiptCase = 'CONFIRMED_ALREADY_SENT';
+    bookingId = String(alreadyConfirmed.booking_id).trim();
+    lines.push(
+      `• Đơn đã xác nhận: <code>${escapeHtml(bookingId)}</code> (Cọc: ${formatVnd(alreadyConfirmed.deposit_amount)})`
+    );
+    if (captionText) {
+      lines.push(`• Tin nhắn kèm: ${escapeHtml(captionText)}`);
+    }
+    lines.push(
+      `✅ <i>Khách gửi bổ sung ảnh bill (đơn ${escapeHtml(bookingId)} đã khớp cọc và báo xác nhận trước đó).</i>`
+    );
+    ackText = `Dạ em nhận được ảnh bill mình gửi rồi nha, khoản cọc của mã đơn ${bookingId} bên em đã nhận đủ và giữ phòng thành công cho mình rồi ạ. Hẹn gặp mình tại Đà Lạt nhé! ☕`;
+  } else {
+    receiptCase = 'NO_ACTIVE_BOOKING';
+    if (captionText) {
+      lines.push(`• Tin nhắn kèm: ${escapeHtml(captionText)}`);
+    }
+    lines.push(`⚠️ <i>Vui lòng kiểm tra app ngân hàng rồi bấm nút Xác nhận bên dưới!</i>`);
   }
-  if (captionText) {
-    lines.push(`• Tin nhắn kèm: ${escapeHtml(captionText)}`);
-  }
-  lines.push(`⚠️ <i>Vui lòng kiểm tra app ngân hàng rồi bấm nút Xác nhận bên dưới!</i>`);
-
-  const inlineKeyboard = latestHold
-    ? [
-        [
-          {
-            text: '✅ Đã nhận cọc (Chốt)',
-            callback_data: `confirm:${latestHold.booking_id}`,
-          },
-          {
-            text: '❌ Hủy / Nhả phòng',
-            callback_data: `cancel:${latestHold.booking_id}`,
-          },
-        ],
-      ]
-    : undefined;
 
   try {
     const imgRes = await fetchMedia(imageUrl);
@@ -1466,6 +1552,8 @@ async function forwardReceiptImageToTelegram(psid, imageUrl, captionText = '') {
       inlineKeyboard,
     });
   }
+
+  return { receiptCase, bookingId, ackText };
 }
 
 const ALLOWED_MEDIA_HOST_SUFFIXES = [
@@ -1625,6 +1713,11 @@ function appendHistory(psid, entry) {
     conversationHistory.set(psid, history);
   }
 }
+
+setDepositConfirmHistoryRecorder((psid, msg) => {
+  appendHistory(String(psid), { role: 'model', parts: [{ text: String(msg) }] });
+});
+setDepositConfirmPsidLock(withPsidLock);
 
 export function getConversationHistorySnapshot(psid) {
   return (conversationHistory.get(String(psid)) || []).map((entry) => ({
@@ -1915,6 +2008,7 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
 
     if (imageAttachments.length > 0) {
       let hasReceipt = false;
+      let receiptAckText = DEFAULT_RECEIPT_ACK_TEXT;
       for (const img of imageAttachments) {
         try {
           const imgData = await downloadImageAsBase64(img.payload.url);
@@ -1923,7 +2017,10 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
 
           if (classification.isReceipt) {
             hasReceipt = true;
-            await forwardReceiptImageToTelegram(psid, img.payload.url, text);
+            const fwdResult = await forwardReceiptImageToTelegram(psid, img.payload.url, text);
+            if (fwdResult?.ackText) {
+              receiptAckText = fwdResult.ackText;
+            }
           } else {
             nonReceiptImageParts.push({
               inlineData: {
@@ -1938,8 +2035,6 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
       }
 
       if (hasReceipt) {
-        const ackText =
-          'Dạ em nhận được ảnh bill mình gửi rồi nha, em chuyển quản lý kiểm tra ngân hàng ít phút rồi nhắn xác nhận giữ phòng ngay cho mình nhé ☕';
         recentReceiptAckAt.set(psid, nowMs());
         appendHistory(psid, {
           role: 'user',
@@ -1947,9 +2042,9 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
         });
         appendHistory(psid, {
           role: 'model',
-          parts: [{ text: ackText }],
+          parts: [{ text: receiptAckText }],
         });
-        await sendText(psid, ackText);
+        await sendText(psid, receiptAckText);
         if (nonReceiptImageParts.length === 0) {
           return;
         }
@@ -1959,14 +2054,14 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
     const userText = String(text || '').trim();
     if (!userText && nonReceiptImageParts.length === 0) return;
 
-    // Bỏ qua tin nhắn rời xác nhận ngắn ngay sau khi vừa gửi ảnh biên lai (vd: "mình gửi nhé", "đây ạ")
+    // Bỏ qua tin nhắn rời xác nhận ngắn ngay sau khi vừa gửi ảnh biên lai (vd: "mình gửi nhé", "chị mới chuyển khoản nha em")
     if (userText && nonReceiptImageParts.length === 0 && imageAttachments.length === 0) {
       const lastReceiptMs = recentReceiptAckAt.get(psid) || 0;
       const isWithinReceiptWindow = lastReceiptMs > 0 && nowMs() - lastReceiptMs <= 15000;
       const isShortReceiptFollowup =
         userText.length <= 60 &&
         !userText.includes('?') &&
-        /^(mình|em|chị|anh|tôi)?\s*(vừa\s*)?(gửi|chuyển|ck|đây|xong|rồi|check|kiểm tra)(\s+(ảnh|bill|biên lai|tiền|cọc|rồi|nhé|nha|ạ|giúp|giùm|em|mình|shop|home|admin|nhen|nè))*\s*[.!❤️🙏]*$/i.test(
+        /^(dạ\s*,?\s*)?(mình|em|chị|anh|tôi)?\s*((vừa|mới|đã)\s*)?(gửi|chuyển|ck|đây|xong|rồi|check|kiểm tra)(\s+(khoản|ảnh|bill|biên lai|tiền|cọc|rồi|nhé|nha|ạ|giúp|giùm|em|mình|shop|home|admin|nhen|nè))*\s*[.!❤️🙏]*$/i.test(
           userText
         );
       if (isWithinReceiptWindow && isShortReceiptFollowup) {

@@ -44,6 +44,7 @@ import {
 import { advanceMockTime } from '../src/utils/clock.js';
 import { createBookingWithLock } from '../src/services/sheets.js';
 import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
+import { flushDueDepositConfirmations } from '../src/services/deposit-confirm.js';
 import {
   processSepayWebhook,
   processTelegramUpdate,
@@ -678,7 +679,15 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(tx.transaction_id, '99001');
     assert.equal(tx.matched_status, 'MATCHED');
     assert.ok(sb.telegramLog.some((m) => String(m.payload?.text || '').includes('TỰ ĐỘNG KHỚP CỌC')));
-    assert.ok(sb.getMessengerTexts('psid_pay1').some((t) => t.includes('DL261222-A1')));
+    // Chưa báo ngay cho khách tại T = 0s (tránh vượt mặt ảnh bill khách đang gửi)
+    assert.equal(sb.getMessengerTexts('psid_pay1').length, 0);
+
+    // Sau đủ 1 phút mới gửi tin xác nhận giữ phòng cho khách
+    sb.advanceTime(60 * 1000);
+    await flushDueDepositConfirmations();
+    assert.equal(sb.getMessengerTexts('psid_pay1').length, 1);
+    assert.ok(sb.getMessengerTexts('psid_pay1')[0].includes('DL261222-A1'));
+    assert.ok(!sb.getMessengerTexts('psid_pay1')[0].includes('tự động nhận được'));
   });
 
   it('TC25: duplicate SePay transaction_id is ignored (no duplicate tx or message)', async () => {
@@ -714,6 +723,14 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     await processSepayWebhook(payload);
 
     assert.equal(sb.getTabObjects('TRANSACTIONS').length, 1);
+    assert.equal(sb.getMessengerTexts('psid_pay2').length, 0);
+
+    sb.advanceTime(60 * 1000);
+    await flushDueDepositConfirmations();
+    assert.equal(sb.getMessengerTexts('psid_pay2').length, 1);
+
+    // Flush lần 2 cũng không gửi trùng
+    await flushDueDepositConfirmations();
     assert.equal(sb.getMessengerTexts('psid_pay2').length, 1);
   });
 
@@ -851,7 +868,12 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     });
 
     assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'CONFIRMED');
+    assert.equal(sb.getMessengerTexts('psid_tg').length, 0);
+
+    sb.advanceTime(60 * 1000);
+    await flushDueDepositConfirmations();
     assert.equal(sb.getMessengerTexts('psid_tg').length, 1);
+    assert.ok(sb.getMessengerTexts('psid_tg')[0].includes('DL261222-T1'));
 
     // /pause -> /resume -> /today
     await processTelegramUpdate({
@@ -1912,5 +1934,209 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(rewriteCalls, 1);
     assert.equal(cleanRes.rewritten, false);
     assert.equal(cleanRes.violations.length, 0);
+  });
+
+  it('TC42: delays deposit confirmation 1 min, handles early/late receipt images logically, and cancels if voided', async () => {
+    setMessageDebounceMs(0);
+    setReceiptClassifier(async () => ({ isReceipt: true, reason: 'mock_receipt' }));
+    try {
+      // 1) Luồng Trâm Lacii: SePay khớp lúc T=0s -> gửi ảnh bill lúc T=20s -> tin xác nhận gửi lúc T=60s
+      const sb1 = useSandbox({
+        bookings: [
+          {
+            booking_id: 'DL261223-LE',
+            created_at: '2026-12-22 08:55:00',
+            psid: 'psid_tram',
+            customer_name: 'Tram Lacii',
+            phone: '0778928926',
+            room_id: 'DL-MAY',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-28 12:00:00',
+            guests: '2',
+            total_amount: '1200000',
+            deposit_amount: '600000',
+            status: 'HOLD',
+            hold_expires_at: '2026-12-22 09:25:00',
+            note: '',
+          },
+        ],
+      });
+
+      await processSepayWebhook({
+        id: 99042,
+        gateway: 'MBBank',
+        transferType: 'in',
+        transferAmount: 600000,
+        transferContent: 'Tram 0778928926',
+      });
+      assert.equal(sb1.getTabObjects('BOOKINGS')[0].status, 'CONFIRMED');
+      assert.equal(sb1.getMessengerTexts('psid_tram').length, 0);
+
+      // T = 20s: khách gửi ảnh bill + câu rời "Chị gửi nha em"
+      sb1.advanceTime(20 * 1000);
+      await handleIncomingCustomerMessage({
+        psid: 'psid_tram',
+        attachments: [{ type: 'image', payload: { url: 'https://scontent.fbcdn.net/receipt-tram.jpg' } }],
+      });
+      await handleIncomingCustomerMessage({
+        psid: 'psid_tram',
+        text: 'Chị gửi nha em',
+      });
+
+      const msgsAt20s = sb1.getMessengerTexts('psid_tram');
+      assert.equal(msgsAt20s.length, 1);
+      assert.ok(msgsAt20s[0].includes('nhận được ảnh bill'));
+      const receiptTg1 = sb1.telegramLog.find((m) =>
+        String(m.payload?.caption || '').includes('Đơn đã khớp cọc')
+      );
+      assert.ok(receiptTg1);
+      assert.equal(receiptTg1.payload?.reply_markup, undefined);
+
+      // T = 60s: tin xác nhận cọc được gửi tiếp nối đúng thứ tự
+      sb1.advanceTime(40 * 1000);
+      await flushDueDepositConfirmations();
+      const msgsAt60s = sb1.getMessengerTexts('psid_tram');
+      assert.equal(msgsAt60s.length, 2);
+      assert.ok(msgsAt60s[1].includes('DL261223-LE'));
+      assert.ok(msgsAt60s[1].includes('giữ phòng thành công'));
+      sb1.teardown();
+
+      // 2) Khách gửi ảnh bill sát giây thứ 55 -> dời ít nhất 15s sau câu nhận ảnh bill
+      const sbBump = useSandbox({
+        bookings: [
+          {
+            booking_id: 'DL261223-BP',
+            created_at: '2026-12-22 08:55:00',
+            psid: 'psid_bump',
+            customer_name: 'Minh Anh',
+            phone: '0908887776',
+            room_id: 'DL-THONG',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            guests: '2',
+            total_amount: '500000',
+            deposit_amount: '250000',
+            status: 'HOLD',
+            hold_expires_at: '2026-12-22 09:25:00',
+            note: '',
+          },
+        ],
+      });
+      await processSepayWebhook({
+        id: 99043,
+        gateway: 'MBBank',
+        transferType: 'in',
+        transferAmount: 250000,
+        transferContent: 'DL261223-BP',
+      });
+      sbBump.advanceTime(55 * 1000);
+      await handleIncomingCustomerMessage({
+        psid: 'psid_bump',
+        attachments: [{ type: 'image', payload: { url: 'https://scontent.fbcdn.net/receipt-bp.jpg' } }],
+      });
+      sbBump.advanceTime(5 * 1000); // T = 60s, mới cách ảnh bill 5s
+      await flushDueDepositConfirmations();
+      assert.equal(sbBump.getMessengerTexts('psid_bump').length, 1);
+      sbBump.advanceTime(10 * 1000); // T = 70s, đủ 15s sau ảnh bill
+      await flushDueDepositConfirmations();
+      assert.equal(sbBump.getMessengerTexts('psid_bump').length, 2);
+      sbBump.teardown();
+
+      // 3) Khách gửi ảnh bill trễ hơn 1 phút (sau khi đã gửi tin xác nhận cọc)
+      const sb2 = useSandbox({
+        bookings: [
+          {
+            booking_id: 'DL261223-LT',
+            created_at: '2026-12-22 08:55:00',
+            psid: 'psid_late_bill',
+            customer_name: 'Lan Chi',
+            phone: '0911222333',
+            room_id: 'DL-THONG',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            guests: '2',
+            total_amount: '500000',
+            deposit_amount: '250000',
+            status: 'HOLD',
+            hold_expires_at: '2026-12-22 09:25:00',
+            note: '',
+          },
+        ],
+      });
+      await processSepayWebhook({
+        id: 99044,
+        gateway: 'MBBank',
+        transferType: 'in',
+        transferAmount: 250000,
+        transferContent: 'DL261223-LT',
+      });
+      sb2.advanceTime(60 * 1000);
+      await flushDueDepositConfirmations();
+      assert.equal(sb2.getMessengerTexts('psid_late_bill').length, 1);
+
+      sb2.advanceTime(30 * 1000);
+      await handleIncomingCustomerMessage({
+        psid: 'psid_late_bill',
+        attachments: [{ type: 'image', payload: { url: 'https://scontent.fbcdn.net/receipt-lt.jpg' } }],
+      });
+      const lateMsgs = sb2.getMessengerTexts('psid_late_bill');
+      assert.equal(lateMsgs.length, 2);
+      assert.ok(lateMsgs[1].includes('DL261223-LT'));
+      assert.ok(lateMsgs[1].includes('đã nhận đủ'));
+      assert.ok(!lateMsgs[1].includes('chuyển quản lý kiểm tra'));
+      sb2.teardown();
+
+      // 4) Hủy đơn trong thời gian chờ 1 phút -> không gửi tin giữ phòng thành công
+      const sb3 = useSandbox({
+        bookings: [
+          {
+            booking_id: 'DL261223-CN',
+            psid: 'psid_cancel_1m',
+            customer_name: 'Tuan',
+            phone: '0905556667',
+            room_id: 'DL-THONG',
+            unit_no: '1',
+            check_in: '2026-12-26 14:00:00',
+            check_out: '2026-12-27 12:00:00',
+            guests: '2',
+            total_amount: '500000',
+            deposit_amount: '250000',
+            status: 'HOLD',
+            hold_expires_at: '2026-12-22 09:25:00',
+            note: '',
+          },
+        ],
+      });
+      await processTelegramUpdate({
+        callback_query: {
+          id: 'cq_c1',
+          data: 'confirm:DL261223-CN',
+          from: { id: 1, first_name: 'An' },
+          message: { chat: { id: -5307366345 }, message_id: 21, text: 'Don moi' },
+        },
+      });
+      sb3.advanceTime(20 * 1000);
+      await processTelegramUpdate({
+        callback_query: {
+          id: 'cq_c2',
+          data: 'cancel:DL261223-CN',
+          from: { id: 1, first_name: 'An' },
+          message: { chat: { id: -5307366345 }, message_id: 21, text: 'Don moi' },
+        },
+      });
+      sb3.advanceTime(60 * 1000);
+      await flushDueDepositConfirmations();
+      const cancelMsgs = sb3.getMessengerTexts('psid_cancel_1m');
+      assert.equal(cancelMsgs.length, 1);
+      assert.ok(cancelMsgs[0].includes('đã được hủy'));
+      assert.ok(!cancelMsgs.some((t) => t.includes('giữ phòng thành công')));
+      sb3.teardown();
+    } finally {
+      resetReceiptClassifier();
+      resetMessageDebounceMs();
+    }
   });
 });

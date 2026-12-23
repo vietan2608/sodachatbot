@@ -4,6 +4,7 @@ import { sendTelegramMessage } from '../services/telegram.js';
 import { parseVnDateTime } from '../utils/availability.js';
 import { nowMs } from '../utils/clock.js';
 import { pendingReceiptBookings } from '../services/ai.js';
+import { flushDueDepositConfirmations } from '../services/deposit-confirm.js';
 
 const CLEANUP_INTERVAL_MS = 2 * 60 * 1000;
 const MS_24_HOURS = 24 * 60 * 60 * 1000;
@@ -41,6 +42,9 @@ export async function runHoldCleanupOnce() {
   isCleanupRunning = true;
 
   try {
+    await flushDueDepositConfirmations().catch((err) => {
+      console.warn('[Cleanup] Flush pending confirmations failed:', err.message);
+    });
     const currentNowMs = nowMs();
     const [bookings, customers] = await Promise.all([
       getBookings(),

@@ -35,6 +35,16 @@ import { getVnDateParts, parseVnDateTime, parseVndAmount } from './utils/availab
 import { nowMs, nowDate } from './utils/clock.js';
 import { startHoldCleanupJob } from './jobs/cleanup.js';
 import {
+  formatPendingConfirmTag,
+  stripPendingConfirmTag,
+  getDepositConfirmDelayMs,
+  scheduleDepositConfirmationNotice,
+  cancelPendingDepositConfirmation,
+  flushDueDepositConfirmations,
+  getNextPendingConfirmationWaitMs,
+  setDepositConfirmKeepaliveTrigger,
+} from './services/deposit-confirm.js';
+import {
   classifyCommentTier,
   DEFAULT_TIER2_DM_MESSAGE,
   extractCommentEventsFromWebhook,
@@ -101,6 +111,74 @@ function clearSentPrivateReplyCache() {
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
 const DEFAULT_IG_USER_ID = '17841444851604259';
+const ALLOWED_CLOUD_RUN_HOST_RE = /^sodachatbot-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/i;
+const INTERNAL_BOOT_SECRET = crypto.randomBytes(32).toString('hex');
+const MAX_FLUSH_KEEPALIVE_MS = 90 * 1000;
+let flushKeepaliveInFlight = false;
+
+function getInternalFlushToken() {
+  const baseSecret =
+    String(
+      process.env.FB_APP_SECRET ||
+        process.env.SEPAY_API_KEY ||
+        process.env.TELEGRAM_WEBHOOK_SECRET ||
+        INTERNAL_BOOT_SECRET
+    ).trim();
+  return crypto
+    .createHmac('sha256', baseSecret)
+    .update('soda-deposit-confirm-flush-v1')
+    .digest('hex');
+}
+
+function resolveAllowedSelfOrigin(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || '').trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed PUBLIC_BASE_URL
+    }
+  }
+  const host = String(req?.get?.('host') || '').trim().toLowerCase();
+  if (host && ALLOWED_CLOUD_RUN_HOST_RE.test(host)) {
+    return `https://${host}`;
+  }
+  return '';
+}
+
+function verifyInternalFlushHeader(req) {
+  const provided = String(req.get('X-Soda-Internal-Flush') || '').trim();
+  if (!provided) return false;
+  const expected = getInternalFlushToken();
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function triggerSelfKeepalive(originBaseUrl) {
+  if (!originBaseUrl || flushKeepaliveInFlight) return;
+  flushKeepaliveInFlight = true;
+  const token = getInternalFlushToken();
+  try {
+    await fetch(`${originBaseUrl}/internal/flush-confirmations`, {
+      method: 'POST',
+      headers: {
+        'X-Soda-Internal-Flush': token,
+      },
+      signal: AbortSignal.timeout(MAX_FLUSH_KEEPALIVE_MS + 10000),
+    });
+  } catch (err) {
+    console.warn('[DepositConfirm] Keepalive request ended with warning:', err.message);
+  } finally {
+    flushKeepaliveInFlight = false;
+  }
+}
+
+setDepositConfirmKeepaliveTrigger(triggerSelfKeepalive);
 
 function isProdEnv() {
   return String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
@@ -333,7 +411,7 @@ async function handleTelegramCommand(message) {
   }
 }
 
-export async function processTelegramUpdate(body) {
+export async function processTelegramUpdate(body, { originBaseUrl = '' } = {}) {
   const callbackQuery = body?.callback_query;
   const message = body?.message;
 
@@ -342,7 +420,7 @@ export async function processTelegramUpdate(body) {
       confirm: async ({ payload: bookingId, callbackQuery: cq }) => {
         const cleanId = String(bookingId).trim();
         return withRoomLock(`BOOKING_${cleanId}`, async () => {
-          const [bookings, rooms] = await Promise.all([
+          const [bookings] = await Promise.all([
             getBookings(),
             getRooms().catch(() => []),
           ]);
@@ -372,9 +450,11 @@ export async function processTelegramUpdate(body) {
           pendingReceiptBookings.delete(cleanId);
           const approver = formatApproverName(cq.from);
           const timeStr = formatCurrentVnTime();
-          const prevNote = String(existing.note || existing.notes || '').trim();
+          const prevNote = stripPendingConfirmTag(existing.note || existing.notes || '');
           const auditTag = `[CONFIRMED by ${approver} at ${timeStr}]`;
-          const nextNote = prevNote ? `${prevNote} ${auditTag}` : auditTag;
+          const dueMs = nowMs() + getDepositConfirmDelayMs();
+          const pendingTag = existing.psid ? formatPendingConfirmTag(dueMs, 0) : '';
+          const nextNote = [prevNote, auditTag, pendingTag].filter(Boolean).join(' ');
 
           const updated = await updateBookingStatus(cleanId, {
             status: 'CONFIRMED',
@@ -383,20 +463,20 @@ export async function processTelegramUpdate(body) {
             notes: nextNote,
           });
 
+          const noticeLine = updated.psid ? '\n• Thông báo khách: Tự động gửi sau 1 phút' : '';
           await updateTelegramActionMessage(
             cq,
-            `✅ <b>ĐÃ XÁC NHẬN CỌC (CHỐT)</b>\n• Duyệt bởi: ${approver}\n• Thời gian: ${timeStr}`
+            `✅ <b>ĐÃ XÁC NHẬN CỌC (CHỐT)</b>\n• Duyệt bởi: ${approver}\n• Thời gian: ${timeStr}${noticeLine}`
           );
 
           if (updated.psid) {
-            const roomName =
-              rooms.find(
-                (r) => String(r.room_id || '').trim() === String(updated.room_id || '').trim()
-              )?.room_name || 'homestay';
-            await sendText(
-              updated.psid,
-              `Dạ homestay đã nhận được tiền cọc cho mã đơn ${cleanId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${updated.unit_no}, nhận phòng ${updated.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
-            );
+            scheduleDepositConfirmationNotice({
+              bookingId: cleanId,
+              psid: updated.psid,
+              amount: 0,
+              dueMs,
+              originBaseUrl,
+            });
           }
           return { text: `Đã chốt đơn ${cleanId} trên Google Sheets` };
         });
@@ -422,9 +502,10 @@ export async function processTelegramUpdate(body) {
           }
 
           pendingReceiptBookings.delete(cleanId);
+          cancelPendingDepositConfirmation(cleanId);
           const approver = formatApproverName(cq.from);
           const timeStr = formatCurrentVnTime();
-          const prevNote = String(existing.note || existing.notes || '').trim();
+          const prevNote = stripPendingConfirmTag(existing.note || existing.notes || '');
           const auditTag = `[CANCELLED by ${approver} at ${timeStr}]`;
           const nextNote = prevNote ? `${prevNote} ${auditTag}` : auditTag;
 
@@ -464,7 +545,7 @@ async function telegramWebhookHandler(req, res) {
   }
 
   await awaitWithTimeout(
-    processTelegramUpdate(req.body),
+    processTelegramUpdate(req.body, { originBaseUrl: resolveAllowedSelfOrigin(req) }),
     TELEGRAM_WEBHOOK_WAIT_MS,
     'Telegram'
   );
@@ -617,6 +698,31 @@ function verifySepayApiKey(req) {
 }
 
 /**
+ * Internal Cloud Run keepalive endpoint that holds CPU allocated during the
+ * 60-second delayed deposit confirmation window and flushes due notices.
+ */
+app.post('/internal/flush-confirmations', async (req, res) => {
+  if (!verifyInternalFlushHeader(req)) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  }
+
+  const deadlineMs = Date.now() + MAX_FLUSH_KEEPALIVE_MS;
+  while (Date.now() < deadlineMs) {
+    const waitMs = getNextPendingConfirmationWaitMs();
+    if (waitMs <= 0) break;
+    const sleepMs = Math.min(waitMs + 250, 15000, Math.max(0, deadlineMs - Date.now()));
+    if (sleepMs <= 0) break;
+    await new Promise((resolve) => {
+      const t = setTimeout(resolve, sleepMs);
+      if (typeof t.unref === 'function') t.unref();
+    });
+  }
+
+  const result = await flushDueDepositConfirmations();
+  return res.status(200).json({ ok: true, ...result });
+});
+
+/**
  * SePay Webhook Receiver:
  * - Authenticates Authorization: Apikey <SEPAY_API_KEY>
  * - Keeps Cloud Run CPU allocated while matching (bounded by SEPAY_WEBHOOK_WAIT_MS)
@@ -626,11 +732,15 @@ app.post('/sepay-webhook', async (req, res) => {
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
 
-  await awaitWithTimeout(processSepayWebhook(req.body), SEPAY_WEBHOOK_WAIT_MS, 'SePay');
+  await awaitWithTimeout(
+    processSepayWebhook(req.body, { originBaseUrl: resolveAllowedSelfOrigin(req) }),
+    SEPAY_WEBHOOK_WAIT_MS,
+    'SePay'
+  );
   return res.status(200).json({ success: true });
 });
 
-async function processSepayWebhook(payload) {
+async function processSepayWebhook(payload, { originBaseUrl = '' } = {}) {
   if (!payload || payload.id === undefined || payload.id === null) {
     return;
   }
@@ -773,9 +883,16 @@ async function processSepayWebhook(payload) {
     await withRoomLock(booking.room_id, async () => {
       if (transferAmount >= depositAmount) {
         pendingReceiptBookings.delete(bookingId);
+        const dueMs = nowMs() + getDepositConfirmDelayMs();
+        const baseNote = stripPendingConfirmTag(booking.note || booking.notes || '');
+        const pendingTag = booking.psid ? formatPendingConfirmTag(dueMs, transferAmount) : '';
+        const nextNote = [baseNote, pendingTag].filter(Boolean).join(' ');
+
         await updateBookingStatus(bookingId, {
           status: 'CONFIRMED',
           hold_expires_at: '',
+          note: nextNote,
+          notes: nextNote,
         });
 
         await appendTransaction({
@@ -801,6 +918,7 @@ async function processSepayWebhook(payload) {
             `• Phòng: ${booking.room_id} (Căn ${booking.unit_no})`,
             `• Số tiền nhận: <b>${transferAmount.toLocaleString('vi-VN')}đ</b> (Yêu cầu cọc: ${depositAmount.toLocaleString('vi-VN')}đ)`,
             `• Mã GD SePay: <code>${transactionId}</code>`,
+            ...(booking.psid ? [`• Thông báo khách: Tự động gửi sau 1 phút`] : []),
           ].join('\n'),
           { parseMode: 'HTML' }
         ).catch((err) => {
@@ -808,16 +926,12 @@ async function processSepayWebhook(payload) {
         });
 
         if (booking.psid) {
-          const rooms = await getRooms().catch(() => []);
-          const roomName =
-            rooms.find(
-              (r) => String(r.room_id || '').trim() === String(booking.room_id || '').trim()
-            )?.room_name || 'homestay';
-          await sendText(
-            booking.psid,
-            `Dạ homestay đã tự động nhận được tiền cọc ${transferAmount.toLocaleString('vi-VN')}đ cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${roomName} - Căn ${booking.unit_no}, nhận phòng ${booking.check_in}). Hẹn gặp anh/chị tại Đà Lạt nhé!`
-          ).catch((err) => {
-            console.warn('[SePay] Messenger notify failed:', err.message);
+          scheduleDepositConfirmationNotice({
+            bookingId,
+            psid: booking.psid,
+            amount: transferAmount,
+            dueMs,
+            originBaseUrl,
           });
         }
       } else {

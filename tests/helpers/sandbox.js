@@ -7,6 +7,10 @@ import {
   resetMediaFetcher,
   clearConversationState,
 } from '../../src/services/ai.js';
+import {
+  clearPendingDepositConfirmations,
+  resetDepositConfirmDelayMs,
+} from '../../src/services/deposit-confirm.js';
 import { setMockNow, resetMockNow, advanceMockTime } from '../../src/utils/clock.js';
 
 export const TAB_HEADERS = Object.freeze({
@@ -413,6 +417,7 @@ export function createHomestaySandbox(options = {}) {
 
   setMockNow(now);
   clearConversationState();
+  resetDepositConfirmDelayMs();
 
   const tables = {
     ROOMS: objectsTo2DArray(TAB_HEADERS.ROOMS, rooms),
@@ -533,6 +538,8 @@ export function createHomestaySandbox(options = {}) {
     resetTelegramTransport();
     resetMediaFetcher();
     clearConversationState();
+    clearPendingDepositConfirmations();
+    resetDepositConfirmDelayMs();
     resetMockNow();
   }
 
