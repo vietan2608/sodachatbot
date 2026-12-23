@@ -218,6 +218,7 @@ function buildSystemInstruction(psid) {
     '  1. Nếu `insufficient_for_full_stay === true` hoặc `available_count === 0` (thiếu phòng kể cả khi đã tính tối đa lót nệm ở ít nhất 1 ngày, hoặc kẹt chéo đêm): PHẢI báo ngay cho anh/chị là homestay không có đủ phòng / đã hết phòng cho đoàn trong khoảng thời gian đó (có thể nêu ngắn gọn ngày bị thiếu theo `insufficient_dates`), TUYỆT ĐỐI KHÔNG đề xuất lót nệm và KHÔNG liệt kê hay mời đặt các phòng còn trống lẻ tẻ. Nếu `exceeds_max_capacity === true`, CHỈ thông báo ngắn gọn, lịch sự rằng homestay đã hết phòng cho số lượng khách đó, TUYỆT ĐỐI KHÔNG liệt kê các phòng còn trống.',
     '  2. Nếu `requires_extra_mattress_proposal === true` (vượt sức chứa tiêu chuẩn nhưng vẫn còn phòng hỗ trợ lót nệm phụ 1m2 để nhận đủ đoàn xuyên suốt cả kỳ): PHẢI (a) báo rõ theo giường tiêu chuẩn hiện chỉ đủ cho `total_standard_capacity` khách (nêu ngày bị thiếu tiêu chuẩn theo `standard_shortage_dates` và báo hết phòng đôi nếu `sold_out_double_rooms` có phần tử), (b) chủ động đề xuất phương án lót thêm nệm phụ theo đúng `extra_mattress_proposal.plan_items` — **chỉ báo giá 1 đêm + phụ thu người ở thêm/đêm** (`extra_guest_surcharge_per_night`), chưa gộp tổng nhiều đêm khi khách chưa chốt, (c) hỏi anh/chị có thấy phương án này ổn không.',
     '  3. Nếu đủ phòng tiêu chuẩn (`insufficient_for_full_stay === false` và không có `requires_extra_mattress_proposal`): tư vấn các hạng phòng trống bình thường với **giá 1 đêm**. Nếu `requested_room_unavailable === true`, PHẢI báo rõ hạng phòng anh/chị hỏi đã hết/không đủ trong ngày đó (`requested_room_insufficient_dates`) trước rồi mới gợi ý phương án phòng khác trong `available_rooms`.',
+    '- Quy tắc khi khách đi 1–2 người (và không chủ động hỏi phòng đôi): Nếu vẫn còn phòng đơn (`Phòng Tiêu Chuẩn`, `Phòng View Đồi`, `Phòng Luxury`), CHỈ tư vấn các hạng phòng đơn, TUYỆT ĐỐI KHÔNG báo `Phòng Double Nhỏ` hay `Phòng Double Lớn`. Chỉ gợi ý sang phòng đôi khi toàn bộ phòng đơn đã kín hết.',
     '- Quy tắc khi khách hỏi cho đoàn từ 3 người trở lên: Nếu còn đủ cả hạng phòng đơn và hạng phòng đôi, hãy gợi ý cho anh/chị lựa chọn CẢ hạng phòng đơn (kèm thông tin lót thêm nệm / phụ thu nếu phù hợp) VÀ hạng phòng đôi. Nếu hạng phòng đôi (`DOI-3NG`, `DOI-4NG`) đã hết (`sold_out_double_rooms` có phần tử hoặc không còn phòng đôi trong `available_rooms`), PHẢI báo ngay cho anh/chị là đã hết phòng đôi rồi mới tư vấn phương án phòng đơn.',
     '- Quy tắc tư vấn nệm & ở thêm người (PHẢI TUÂN THỦ CHÍNH XÁC):',
     '  + Tất cả hạng phòng đơn (`DON-TC`, `DON-VD`, `DON-LUX`) đều dùng nệm 1m6. Nếu anh/chị hỏi phòng đơn ở 3 người: báo rõ có phụ thu thêm người (`EXTRA_GUEST` trong `surcharge_policies`) kèm nhắn nhủ khéo léo là giường 1m6 hơi chật cho 3 người lớn, còn 2 người lớn + 1 trẻ em vẫn thoải mái.',
@@ -378,6 +379,43 @@ const functionDeclarations = [
 // TOOL IMPLEMENTATIONS
 // ============================================================================
 
+function formatPublicRoomName(room) {
+  return String(room?.room_name || room?.room_id || '').replace(/Doulbe/gi, 'Double');
+}
+
+function isDoubleOrLargeRoom(room) {
+  const id = String(room?.room_id || '').trim().toUpperCase();
+  const nm = normalizeViText(room?.room_name);
+  return (
+    id.startsWith('DOI-') ||
+    id === 'DL-VILLA' ||
+    nm.includes('double') ||
+    nm.includes('phong doi') ||
+    Number(room?.max_guests || 0) > 2
+  );
+}
+
+export function filterRoomsForGuestQuote(
+  availableRooms = [],
+  { guestCount = 1, roomsNeeded = 1, roomQuery = '' } = {}
+) {
+  const list = Array.isArray(availableRooms) ? availableRooms : [];
+  const q = normalizeViText(roomQuery);
+  const explicitDoubleQuery =
+    Boolean(q) &&
+    (q.startsWith('doi') || q.includes('double') || q.includes('phong doi') || q.includes('villa'));
+
+  if (guestCount <= 2 && roomsNeeded === 1 && !explicitDoubleQuery) {
+    const singleRooms = list.filter((r) => !isDoubleOrLargeRoom(r));
+    if (singleRooms.length > 0) {
+      return { roomsToQuote: singleRooms, onlyDoubleRoomsLeft: false };
+    }
+    return { roomsToQuote: list, onlyDoubleRoomsLeft: list.length > 0 };
+  }
+
+  return { roomsToQuote: list, onlyDoubleRoomsLeft: false };
+}
+
 function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, guestCount, pricingRules }) {
   const availableRooms = [];
   for (const { room, availability, baseMaxGuests, maxAllowedGuests, mattressPolicy } of roomAvailabilities) {
@@ -406,7 +444,7 @@ function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, gues
 
     availableRooms.push({
       room_id: room.room_id,
-      room_name: room.room_name || room.room_id,
+      room_name: formatPublicRoomName(room),
       max_guests: baseMaxGuests || null,
       max_guests_with_extra_mattress: maxAllowedGuests || null,
       fits_single_room: fitsSingleRoom,
@@ -438,7 +476,7 @@ function buildUnavailableRoomsReport(roomAvailabilities) {
     .filter((item) => !item.availability.available)
     .map(({ room, availability }) => ({
       room_id: room.room_id,
-      room_name: room.room_name || room.room_id,
+      room_name: formatPublicRoomName(room),
       reason: availability.suggestedCheckIn
         ? `Đang có khách / trong thời gian dọn phòng (${availability.cleaningBufferHrs}h). Giờ nhận trống sớm nhất: ${availability.suggestedCheckIn}`
         : 'Hết căn trống trong khung giờ này',
@@ -514,7 +552,7 @@ function buildExtraMattressProposal({
     );
     planItems.push({
       room_id: room.room_id,
-      room_name: room.room_name || room.room_id,
+      room_name: formatPublicRoomName(room),
       units: unitCount,
       price_per_night: weekdayNum,
       standard_guests: unitCount * baseMaxGuests,
@@ -819,6 +857,11 @@ export async function toolCheckAvailability({
   const soldOutDoubleRooms = unavailableRooms.filter((r) =>
     String(r.room_id || '').toUpperCase().startsWith('DOI-')
   );
+  const quoteFilter = filterRoomsForGuestQuote(availableRooms, {
+    guestCount,
+    roomsNeeded,
+    roomQuery: room_id,
+  });
 
   return {
     check_in,
@@ -829,11 +872,13 @@ export async function toolCheckAvailability({
     insufficient_for_full_stay: false,
     double_rooms_available: availableDoubleRooms.length > 0,
     sold_out_double_rooms: soldOutDoubleRooms,
+    only_double_rooms_left_for_small_group: quoteFilter.onlyDoubleRoomsLeft,
     total_available_capacity: stayEval.effectiveContinuousCapacity,
     can_combine_rooms: stayEval.effectiveContinuousCapacity >= guestCount,
     per_night_summary: perNightReport,
     ...(requestedRoomFallback ? { note: `Không có mã phòng "${room_id}", đang hiển thị toàn bộ các hạng phòng còn trống.` } : {}),
     available_rooms: availableRooms,
+    rooms_to_quote: quoteFilter.roomsToQuote,
     surcharge_policies: surchargePolicies,
   };
 }
@@ -1275,8 +1320,18 @@ export async function toolRequestHumanSupport({ psid, reason, customer_phone = '
 async function executeFunctionCall(call, psid) {
   const args = call.args || {};
   switch (call.name) {
-    case 'check_availability':
-      return toolCheckAvailability(args);
+    case 'check_availability': {
+      const res = await toolCheckAvailability(args);
+      if (res && Array.isArray(res.rooms_to_quote) && res.rooms_to_quote.length > 0) {
+        const { rooms_to_quote, ...rest } = res;
+        return {
+          ...rest,
+          available_count: rooms_to_quote.length,
+          available_rooms: rooms_to_quote,
+        };
+      }
+      return res;
+    }
     case 'send_room_photos':
       return toolSendRoomPhotos(args, psid);
     case 'create_booking_and_qr':

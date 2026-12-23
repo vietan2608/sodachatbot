@@ -1805,4 +1805,66 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       resetMessageDebounceMs();
     }
   });
+
+  it('TC40: hides double rooms when quoting 1-2 guests if single rooms remain, normalizes Doulbe typo', async () => {
+    const realRooms = [
+      { room_id: 'DON-TC', room_name: 'Phòng Tiêu Chuẩn', max_guests: '2', total_units: '1', price_weekday: '450.000 ₫', price_weekend: '450.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DON-VD', room_name: 'Phòng View Đồi', max_guests: '2', total_units: '1', price_weekday: '600.000 ₫', price_weekend: '600.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DON-LUX', room_name: 'Phòng Luxury', max_guests: '2', total_units: '1', price_weekday: '750.000 ₫', price_weekend: '750.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DOI-3NG', room_name: 'Phòng Double Nhỏ', max_guests: '4', total_units: '1', price_weekday: '700.000 ₫', price_weekend: '700.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+      { room_id: 'DOI-4NG', room_name: 'Phòng Doulbe Lớn', max_guests: '5', total_units: '1', price_weekday: '800.000 ₫', price_weekend: '800.000 ₫', deposit_pct: '50', cleaning_buffer_hrs: '2' },
+    ];
+
+    // 1. guests=2 with single rooms available -> rooms_to_quote only has 3 single rooms
+    let sb = createHomestaySandbox({ now: DEFAULT_NOW_VN, rooms: realRooms });
+    activeSandbox = sb;
+    const res2 = await toolCheckAvailability({
+      check_in: '2026-12-25 14:00',
+      check_out: '2026-12-27 12:00',
+      guests: 2,
+    });
+    assert.deepEqual(
+      res2.rooms_to_quote.map((r) => r.room_id),
+      ['DON-TC', 'DON-VD', 'DON-LUX']
+    );
+    assert.equal(res2.only_double_rooms_left_for_small_group, false);
+    // Typo normalized in public room_name
+    const doi4 = res2.available_rooms.find((r) => r.room_id === 'DOI-4NG');
+    assert.equal(doi4.room_name, 'Phòng Double Lớn');
+
+    // 2. guests=3 -> includes both single and double rooms
+    const res3 = await toolCheckAvailability({
+      check_in: '2026-12-25 14:00',
+      check_out: '2026-12-27 12:00',
+      guests: 3,
+    });
+    assert.ok(res3.rooms_to_quote.some((r) => r.room_id === 'DOI-3NG'));
+    assert.ok(res3.rooms_to_quote.some((r) => r.room_id === 'DOI-4NG'));
+
+    // 3. guests=2 when ALL single rooms are sold out -> falls back to double rooms
+    sb = createHomestaySandbox({
+      now: DEFAULT_NOW_VN,
+      rooms: realRooms,
+      bookings: ['DON-TC', 'DON-VD', 'DON-LUX'].map((rid, idx) => ({
+        booking_id: `DL261225-S${idx}`,
+        room_id: rid,
+        unit_no: '1',
+        check_in: '2026-12-25 14:00:00',
+        check_out: '2026-12-27 12:00:00',
+        guests: '2',
+        status: 'CONFIRMED',
+      })),
+    });
+    activeSandbox = sb;
+    const res2Fallback = await toolCheckAvailability({
+      check_in: '2026-12-25 14:00',
+      check_out: '2026-12-27 12:00',
+      guests: 2,
+    });
+    assert.equal(res2Fallback.only_double_rooms_left_for_small_group, true);
+    assert.deepEqual(
+      res2Fallback.rooms_to_quote.map((r) => r.room_id),
+      ['DOI-3NG', 'DOI-4NG']
+    );
+  });
 });
