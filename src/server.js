@@ -32,6 +32,42 @@ import {
 
 const MAX_SENT_PRIVATE_REPLY_CACHE = 5000;
 const sentPrivateReplyCommentIds = new Set();
+const MAX_PROCESSED_MIDS_CACHE = 5000;
+const processedMessageMids = new Set();
+const META_WEBHOOK_WAIT_MS = 15000;
+const TELEGRAM_WEBHOOK_WAIT_MS = 15000;
+const SEPAY_WEBHOOK_WAIT_MS = 6500;
+
+function markMessageMidProcessed(key) {
+  if (processedMessageMids.size >= MAX_PROCESSED_MIDS_CACHE) {
+    const first = processedMessageMids.values().next().value;
+    if (first !== undefined) processedMessageMids.delete(first);
+  }
+  processedMessageMids.add(key);
+}
+
+function clearProcessedMessageMidsCache() {
+  processedMessageMids.clear();
+}
+
+async function awaitWithTimeout(workPromise, timeoutMs, label) {
+  let timer = null;
+  const guarded = Promise.resolve(workPromise).catch((err) => {
+    console.error(`[${label}] Processing error:`, err);
+  });
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      console.warn(`[${label}] Still running after ${timeoutMs}ms; returning HTTP 200 early`);
+      resolve('timeout');
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+  });
+  try {
+    await Promise.race([guarded, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function escapeHtmlSafe(str) {
   return String(str ?? '')
@@ -129,9 +165,10 @@ app.get('/webhook', (req, res) => {
 
 /**
  * Facebook Messenger Webhook Receiver
- * Responds 200 OK immediately so Meta does not retry, then processes asynchronously.
+ * Keeps Cloud Run CPU allocated while processing (bounded by META_WEBHOOK_WAIT_MS < Meta's 20s timeout),
+ * so replies finish in ~2-5s instead of getting CPU-throttled after an instant HTTP 200.
  */
-app.post('/webhook', (req, res) => {
+app.post('/webhook', async (req, res) => {
   if (!verifyMetaSignature(req)) {
     console.warn('[Webhook] Rejected POST /webhook: invalid X-Hub-Signature-256');
     return res.sendStatus(403);
@@ -144,15 +181,8 @@ app.post('/webhook', (req, res) => {
 
   console.log(`[Webhook] Received ${body.object} event, entries:`, body.entry?.length || 0);
 
-  // Acknowledge immediately within milliseconds
-  res.status(200).send('EVENT_RECEIVED');
-
-  // Process events asynchronously
-  setImmediate(() => {
-    processMessengerWebhook(body).catch((err) => {
-      console.error('[Webhook] Async processing error:', err);
-    });
-  });
+  await awaitWithTimeout(processMessengerWebhook(body), META_WEBHOOK_WAIT_MS, 'Webhook');
+  return res.status(200).send('EVENT_RECEIVED');
 });
 
 function verifyTelegramSecret(req) {
@@ -423,14 +453,12 @@ async function telegramWebhookHandler(req, res) {
     return res.sendStatus(403);
   }
 
-  res.sendStatus(200);
-
-  const body = req.body;
-  setImmediate(() => {
-    processTelegramUpdate(body).catch((err) => {
-      console.error('[Telegram] Async update error:', err);
-    });
-  });
+  await awaitWithTimeout(
+    processTelegramUpdate(req.body),
+    TELEGRAM_WEBHOOK_WAIT_MS,
+    'Telegram'
+  );
+  return res.sendStatus(200);
 }
 
 /**
@@ -581,22 +609,15 @@ function verifySepayApiKey(req) {
 /**
  * SePay Webhook Receiver:
  * - Authenticates Authorization: Apikey <SEPAY_API_KEY>
- * - Responds 200 {"success": true} immediately, then processes asynchronously
+ * - Keeps Cloud Run CPU allocated while matching (bounded by SEPAY_WEBHOOK_WAIT_MS)
  */
-app.post('/sepay-webhook', (req, res) => {
+app.post('/sepay-webhook', async (req, res) => {
   if (!verifySepayApiKey(req)) {
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
 
-  // Acknowledge immediately within milliseconds as required by SePay
-  res.status(200).json({ success: true });
-
-  const payload = req.body;
-  setImmediate(() => {
-    processSepayWebhook(payload).catch((err) => {
-      console.error('[SePay] Async processing error:', err);
-    });
-  });
+  await awaitWithTimeout(processSepayWebhook(req.body), SEPAY_WEBHOOK_WAIT_MS, 'SePay');
+  return res.status(200).json({ success: true });
 });
 
 async function processSepayWebhook(payload) {
@@ -940,6 +961,15 @@ async function processMessengerWebhook(body) {
         if (senderId === entryId || (configuredIgId && senderId === configuredIgId)) continue;
         if (!event.message && !event.postback) continue;
       }
+      const rawMid = String(event.message?.mid || '').trim();
+      if (rawMid) {
+        const midKey = `${isInstagram ? 'ig' : 'fb'}:${rawMid}`;
+        if (processedMessageMids.has(midKey)) {
+          console.log(`[Webhook] Duplicate message mid ignored: ${midKey}`);
+          continue;
+        }
+        markMessageMidProcessed(midKey);
+      }
       await handleMessagingEvent(event, {
         channel: isInstagram ? 'instagram' : 'facebook',
       });
@@ -994,6 +1024,7 @@ if (isDirectRun) {
 
 export {
   app,
+  clearProcessedMessageMidsCache,
   clearSentPrivateReplyCache,
   handleCommentWebhookChanges,
   processMessengerWebhook,

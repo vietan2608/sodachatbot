@@ -14,10 +14,13 @@ import {
   setMessengerTransport,
 } from '../src/services/messenger.js';
 import {
+  clearProcessedMessageMidsCache,
   clearSentPrivateReplyCache,
   handleCommentWebhookChanges,
   processMessengerWebhook,
 } from '../src/server.js';
+import { setSheetsAdapter, resetSheetsAdapter } from '../src/services/sheets.js';
+import { setMessageDebounceMs } from '../src/services/ai.js';
 import {
   DEFAULT_TIER2_DM_MESSAGE,
   classifyCommentTier,
@@ -403,4 +406,50 @@ test('DEFAULT_TIER2_DM_MESSAGE uses em/anh-chi voice and .env.example has no lea
   assert.equal(envExample.includes('9069066862:'), false);
   assert.equal(envExample.includes('0927156102'), false);
   assert.equal(envExample.includes('-5307366345'), false);
+});
+
+test('processMessengerWebhook deduplicates repeated Meta event.message.mid deliveries', async () => {
+  clearProcessedMessageMidsCache();
+  setMessageDebounceMs(0);
+  let customersReads = 0;
+  setSheetsAdapter({
+    getValues: async (tabName) => {
+      if (tabName === 'CUSTOMERS') {
+        customersReads += 1;
+        return [
+          ['psid', 'full_name', 'phone', 'bot_paused_until', 'last_message_at', 'summary'],
+          ['PSID_DEDUP', 'Test Guest', '', '2099-12-31 23:59:59', '', ''],
+        ];
+      }
+      return [];
+    },
+    appendRow: async () => {},
+    updateRow: async () => {},
+  });
+
+  const payload = {
+    object: 'page',
+    entry: [
+      {
+        id: '101759054678553',
+        messaging: [
+          {
+            sender: { id: 'PSID_DEDUP' },
+            recipient: { id: '101759054678553' },
+            message: { mid: 'm_DEDUP_TEST_123', text: 'Xin chào' },
+          },
+        ],
+      },
+    ],
+  };
+
+  try {
+    await processMessengerWebhook(payload);
+    await processMessengerWebhook(payload);
+    assert.equal(customersReads, 1);
+  } finally {
+    resetSheetsAdapter();
+    clearProcessedMessageMidsCache();
+    setMessageDebounceMs(350);
+  }
 });
