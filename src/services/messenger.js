@@ -1,8 +1,13 @@
+import { nowMs } from '../utils/clock.js';
+
 const GRAPH_API_VERSION = 'v27.0';
 const GRAPH_API_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
 const DEFAULT_IG_USER_ID = '17841444851604259';
+const MAX_BOT_SENT_MIDS = 5000;
 
 let messengerTransport = null;
+let messengerHistoryFetcher = null;
+const botSentMessageIds = new Set();
 
 export function setMessengerTransport(fn) {
   messengerTransport = typeof fn === 'function' ? fn : null;
@@ -10,6 +15,48 @@ export function setMessengerTransport(fn) {
 
 export function resetMessengerTransport() {
   messengerTransport = null;
+}
+
+export function setMessengerHistoryFetcher(fn) {
+  messengerHistoryFetcher = typeof fn === 'function' ? fn : null;
+}
+
+export function resetMessengerHistoryFetcher() {
+  messengerHistoryFetcher = null;
+}
+
+export function markBotSentMessageId(mid) {
+  const clean = String(mid || '').trim();
+  if (!clean) return;
+  if (botSentMessageIds.size >= MAX_BOT_SENT_MIDS) {
+    const first = botSentMessageIds.values().next().value;
+    if (first !== undefined) botSentMessageIds.delete(first);
+  }
+  botSentMessageIds.add(clean);
+}
+
+export function wasMessageSentByBot(mid) {
+  const clean = String(mid || '').trim();
+  return clean ? botSentMessageIds.has(clean) : false;
+}
+
+export function clearBotSentMessageIds() {
+  botSentMessageIds.clear();
+}
+
+/**
+ * Filter out Facebook Page automated system notices / Instant Replies / CRM tags
+ * so they do not pollute the AI conversation history.
+ */
+export function isPageSystemNoiseMessage(text) {
+  const t = String(text || '').trim();
+  if (!t) return true;
+  return (
+    /^Cảm ơn bạn đã liên hệ Soda House/i.test(t) ||
+    /^Đã thêm nhãn tự động:/i.test(t) ||
+    /đã chỉ định cuộc trò chuyện này cho/i.test(t) ||
+    /đã đánh dấu trạng thái đơn đặt hàng/i.test(t)
+  );
 }
 
 function getPageAccessToken() {
@@ -66,10 +113,12 @@ export function truncateText(text, maxLen = 80) {
 
 async function callSendApi(payload, { channel = 'facebook' } = {}) {
   if (messengerTransport) {
-    if (channel === 'instagram') {
-      return messengerTransport({ type: 'api', channel: 'instagram', payload });
-    }
-    return messengerTransport({ type: 'api', payload });
+    const res =
+      channel === 'instagram'
+        ? await messengerTransport({ type: 'api', channel: 'instagram', payload })
+        : await messengerTransport({ type: 'api', payload });
+    if (res?.message_id) markBotSentMessageId(res.message_id);
+    return res;
   }
 
   if (channel === 'instagram') {
@@ -90,6 +139,7 @@ async function callSendApi(payload, { channel = 'facebook' } = {}) {
       const errMsg = data?.error?.message || res.statusText || 'Unknown Instagram Messaging API error';
       throw new Error(`Instagram Messaging API error (${res.status}): ${redactGraphError(errMsg)}`);
     }
+    if (data?.message_id) markBotSentMessageId(data.message_id);
     return data;
   }
 
@@ -107,7 +157,138 @@ async function callSendApi(payload, { channel = 'facebook' } = {}) {
     const errMsg = data?.error?.message || res.statusText || 'Unknown Messenger API error';
     throw new Error(`Messenger API error (${res.status}): ${redactGraphError(errMsg)}`);
   }
+  if (data?.message_id) markBotSentMessageId(data.message_id);
   return data;
+}
+
+/**
+ * Fetch the text of a message that a customer replied to (`event.message.reply_to.mid`).
+ * Returns null cleanly during offline tests or if the message cannot be loaded.
+ */
+export async function fetchQuotedMessageText(mid, { channel = 'facebook' } = {}) {
+  const cleanMid = String(mid || '').trim();
+  if (!cleanMid) return null;
+
+  if (messengerHistoryFetcher) {
+    const res = await messengerHistoryFetcher({ type: 'quoted', mid: cleanMid, channel });
+    const txt = String(res || '').trim();
+    return txt || null;
+  }
+
+  if (messengerTransport) return null;
+  if (channel !== 'facebook') return null;
+  const token = process.env.FB_PAGE_ACCESS_TOKEN;
+  if (!token) return null;
+
+  const url = `${GRAPH_API_BASE}/${encodeURIComponent(cleanMid)}?fields=id,created_time,from,message&access_token=${encodeURIComponent(token)}`;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      console.warn(
+        `[Messenger] fetchQuotedMessageText failed (${res.status}): ${redactGraphError(data?.error?.message || res.statusText)}`
+      );
+      return null;
+    }
+    const text = String(data?.message || '').trim();
+    return text && !isPageSystemNoiseMessage(text) ? text : null;
+  } catch (err) {
+    console.warn(`[Messenger] fetchQuotedMessageText error: ${redactGraphError(err.message)}`);
+    return null;
+  }
+}
+
+/**
+ * Fetch recent messages from the Meta Conversations API to re-hydrate AI memory
+ * after a Cloud Run container restart / cold start.
+ * Returns messages sorted oldest -> newest within maxAgeMs (default 24h).
+ */
+export async function fetchRecentThreadMessages(
+  psid,
+  { limit = 24, maxAgeMs = 24 * 60 * 60 * 1000 } = {}
+) {
+  const { channel, id } = parseRecipient(psid);
+  if (!id) return [];
+
+  let rawMessages = [];
+  let ownerId = '';
+
+  if (messengerHistoryFetcher) {
+    const fetched = await messengerHistoryFetcher({ type: 'thread', psid, limit, maxAgeMs });
+    if (Array.isArray(fetched)) {
+      rawMessages = fetched;
+    } else if (fetched && Array.isArray(fetched.messages)) {
+      rawMessages = fetched.messages;
+      ownerId = String(fetched.ownerId || '').trim();
+    }
+  } else {
+    if (messengerTransport) return [];
+    const token =
+      channel === 'instagram'
+        ? process.env.IG_ACCESS_TOKEN || process.env.FB_PAGE_ACCESS_TOKEN
+        : process.env.FB_PAGE_ACCESS_TOKEN;
+    if (!token) return [];
+
+    ownerId =
+      channel === 'instagram'
+        ? String(process.env.IG_USER_ID || DEFAULT_IG_USER_ID).trim()
+        : String(process.env.FB_PAGE_ID || '').trim();
+    if (!ownerId) return [];
+
+    const url =
+      channel === 'instagram'
+        ? `${GRAPH_API_BASE}/${encodeURIComponent(ownerId)}/conversations?platform=instagram&user_id=${encodeURIComponent(id)}&fields=id,messages.limit(${encodeURIComponent(limit)}){id,created_time,from,message}&access_token=${encodeURIComponent(token)}`
+        : `${GRAPH_API_BASE}/${encodeURIComponent(ownerId)}/conversations?user_id=${encodeURIComponent(id)}&fields=id,messages.limit(${encodeURIComponent(limit)}){id,created_time,from,message}&access_token=${encodeURIComponent(token)}`;
+
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        console.warn(
+          `[Messenger] fetchRecentThreadMessages failed (${channel}, ${res.status}): ${redactGraphError(data?.error?.message || res.statusText)}`
+        );
+        return [];
+      }
+      rawMessages = data?.data?.[0]?.messages?.data || [];
+    } catch (err) {
+      console.warn(
+        `[Messenger] fetchRecentThreadMessages error (${channel}): ${redactGraphError(err.message)}`
+      );
+      return [];
+    }
+  }
+
+  const cutoffMs = nowMs() - maxAgeMs;
+  const parsed = [];
+
+  for (const m of rawMessages) {
+    if (!m) continue;
+    const text = String(m.text ?? m.message ?? '').trim();
+    if (!text || isPageSystemNoiseMessage(text)) continue;
+
+    const createdRaw = m.createdTimeMs ?? m.created_time;
+    const createdTimeMs =
+      typeof createdRaw === 'number' ? createdRaw : Date.parse(String(createdRaw || ''));
+    if (!Number.isFinite(createdTimeMs) || createdTimeMs < cutoffMs) continue;
+
+    const fromId = String(m.from?.id || '').trim();
+    const role =
+      m.role === 'user' || m.role === 'model'
+        ? m.role
+        : ownerId && fromId === ownerId
+          ? 'model'
+          : 'user';
+
+    parsed.push({
+      mid: String(m.mid || m.id || '').trim(),
+      role,
+      text,
+      createdTimeMs,
+    });
+  }
+
+  parsed.sort((a, b) => a.createdTimeMs - b.createdTimeMs);
+  return parsed;
 }
 
 /**

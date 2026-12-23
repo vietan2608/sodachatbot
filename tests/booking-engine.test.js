@@ -19,14 +19,28 @@ import {
   toolCreateBookingAndQr,
   toolSendRoomPhotos,
   handleIncomingCustomerMessage,
+  ensureConversationHistoryHydrated,
+  getConversationHistorySnapshot,
+  clearConversationState,
   setMessageDebounceMs,
   setReceiptClassifier,
   resetReceiptClassifier,
 } from '../src/services/ai.js';
+import {
+  setMessengerHistoryFetcher,
+  resetMessengerHistoryFetcher,
+  markBotSentMessageId,
+  clearBotSentMessageIds,
+} from '../src/services/messenger.js';
 import { advanceMockTime } from '../src/utils/clock.js';
 import { createBookingWithLock } from '../src/services/sheets.js';
 import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
-import { processSepayWebhook, processTelegramUpdate } from '../src/server.js';
+import {
+  processSepayWebhook,
+  processTelegramUpdate,
+  processMessengerWebhook,
+  clearProcessedMessageMidsCache,
+} from '../src/server.js';
 
 let activeSandbox = null;
 function useSandbox(options = {}) {
@@ -1551,5 +1565,159 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(emptyRes.no_media_yet, true);
     assert.equal(emptyRes.sent_card, false);
     assert.equal(sbEmpty.getMessengerTexts('psid_gallery_empty').length, 0);
+  });
+
+  it('TC38: hydrates 24h thread history after cold start, resolves reply_to quote, and tracks human Page echoes', async () => {
+    const sb = createHomestaySandbox({ now: '2026-12-23 11:36:00' });
+    activeSandbox = sb;
+    clearConversationState();
+    clearBotSentMessageIds();
+    clearProcessedMessageMidsCache();
+    setMessageDebounceMs(0);
+    setReceiptClassifier(async () => ({ isReceipt: true, reason: 'mock_receipt' }));
+
+    const psid = '3382112261823573';
+    const quotedCalls = [];
+
+    setMessengerHistoryFetcher(async (req) => {
+      if (req.type === 'quoted') {
+        quotedCalls.push(req.mid);
+        if (req.mid === 'm_orig_26_27') {
+          return 'Cho mình hỏi còn phòng 2ng ngày 26,27/12 ko ạ';
+        }
+        return null;
+      }
+      if (req.type === 'thread') {
+        return {
+          ownerId: '101759054678553',
+          messages: [
+            {
+              id: 'm_old_2024',
+              created_time: '2024-05-30T15:34:07+0000',
+              from: { id: psid },
+              message: 'Tin nhắn cũ năm 2024 không được nạp',
+            },
+            {
+              id: 'm_orig_26_27',
+              created_time: '2026-12-23T04:16:10+0000',
+              from: { id: psid },
+              message: 'Cho mình hỏi còn phòng 2ng ngày 26,27/12 ko ạ',
+            },
+            {
+              id: 'm_instant_reply',
+              created_time: '2026-12-23T04:16:13+0000',
+              from: { id: '101759054678553' },
+              message: 'Cảm ơn bạn đã liên hệ Soda House, Chúng tôi sẽ trả lời bạn sớm nhất.',
+            },
+            {
+              id: 'm_bot_reply',
+              created_time: '2026-12-23T04:19:59+0000',
+              from: { id: '101759054678553' },
+              message: 'Dạ ngày 26-28/12 bên em còn phòng cho 2 người ạ',
+            },
+            {
+              id: 'm_crm_tag',
+              created_time: '2026-12-23T04:20:00+0000',
+              from: { id: '101759054678553' },
+              message: 'Đã thêm nhãn tự động: Đã đặt giai đoạn của khách hàng tiềm năng thành Tiếp nhận.',
+            },
+            {
+              id: 'm_current_incoming',
+              created_time: '2026-12-23T04:35:53+0000',
+              from: { id: psid },
+              message: 'Nãy mình hỏi ngày này á',
+            },
+          ],
+        };
+      }
+      return null;
+    });
+
+    try {
+      // 1. Cold-start hydration drops 2024, noise, and excluded current mid
+      await ensureConversationHistoryHydrated(psid, { excludeMids: ['m_current_incoming'] });
+      const hydrated = getConversationHistorySnapshot(psid);
+      assert.equal(hydrated.length, 2);
+      assert.equal(hydrated[0].role, 'user');
+      assert.equal(hydrated[0].parts[0].text, 'Cho mình hỏi còn phòng 2ng ngày 26,27/12 ko ạ');
+      assert.equal(hydrated[1].role, 'model');
+      assert.equal(hydrated[1].parts[0].text, 'Dạ ngày 26-28/12 bên em còn phòng cho 2 người ạ');
+
+      // 2. Human Page admin echo is recorded; bot echo & Instant Reply noise are ignored
+      markBotSentMessageId('m_bot_own_echo');
+      await processMessengerWebhook({
+        object: 'page',
+        entry: [
+          {
+            id: '101759054678553',
+            messaging: [
+              {
+                sender: { id: '101759054678553' },
+                recipient: { id: psid },
+                message: { is_echo: true, mid: 'm_bot_own_echo', text: 'Tin của chính bot' },
+              },
+              {
+                sender: { id: '101759054678553' },
+                recipient: { id: psid },
+                message: {
+                  is_echo: true,
+                  mid: 'm_noise_echo',
+                  text: 'Việt Ân đã chỉ định cuộc trò chuyện này cho Việt Ân.',
+                },
+              },
+              {
+                sender: { id: '101759054678553' },
+                recipient: { id: psid },
+                message: {
+                  is_echo: true,
+                  mid: 'm_admin_confirm',
+                  text: 'Dạ em chôt mình ngày 26-28 nhen',
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const afterEcho = getConversationHistorySnapshot(psid);
+      const modelTexts = afterEcho.filter((e) => e.role === 'model').map((e) => e.parts[0].text).join('\n');
+      assert.ok(modelTexts.includes('[Nhân viên lễ tân Page nhắn]: Dạ em chôt mình ngày 26-28 nhen'));
+      assert.ok(!modelTexts.includes('Tin của chính bot'));
+      assert.ok(!modelTexts.includes('đã chỉ định'));
+
+      // 3. reply_to.mid quoted message is fetched and prepended to the customer turn
+      await processMessengerWebhook({
+        object: 'page',
+        entry: [
+          {
+            id: '101759054678553',
+            messaging: [
+              {
+                sender: { id: psid },
+                recipient: { id: '101759054678553' },
+                message: {
+                  mid: 'm_reply_msg',
+                  text: 'Nãy mình hỏi ngày này á',
+                  reply_to: { mid: 'm_orig_26_27' },
+                  attachments: [{ type: 'image', payload: { url: 'mock://receipt.png' } }],
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      assert.deepEqual(quotedCalls, ['m_orig_26_27']);
+      const afterReply = getConversationHistorySnapshot(psid);
+      const lastUser = [...afterReply].reverse().find((e) => e.role === 'user');
+      assert.ok(lastUser.parts[0].text.includes('Cho mình hỏi còn phòng 2ng ngày 26,27/12 ko ạ'));
+      assert.ok(lastUser.parts[0].text.includes('Nãy mình hỏi ngày này á'));
+    } finally {
+      resetMessengerHistoryFetcher();
+      resetReceiptClassifier();
+      clearBotSentMessageIds();
+      clearProcessedMessageMidsCache();
+      clearConversationState();
+    }
   });
 });

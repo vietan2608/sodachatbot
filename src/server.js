@@ -3,7 +3,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
 import express from 'express';
-import { sendText, sendPrivateReplyByCommentId } from './services/messenger.js';
+import {
+  sendText,
+  sendPrivateReplyByCommentId,
+  fetchQuotedMessageText,
+  isPageSystemNoiseMessage,
+  wasMessageSentByBot,
+} from './services/messenger.js';
 import {
   handleCallbackQuery,
   editTelegramMessageText,
@@ -20,7 +26,11 @@ import {
   resumeCustomerBot,
   withRoomLock,
 } from './services/sheets.js';
-import { handleIncomingCustomerMessage, pendingReceiptBookings } from './services/ai.js';
+import {
+  handleIncomingCustomerMessage,
+  pendingReceiptBookings,
+  recordPageAdminEchoMessage,
+} from './services/ai.js';
 import { getVnDateParts, parseVnDateTime, parseVndAmount } from './utils/availability.js';
 import { nowMs, nowDate } from './utils/clock.js';
 import { startHoldCleanupJob } from './jobs/cleanup.js';
@@ -954,7 +964,25 @@ async function processMessengerWebhook(body) {
     const entryId = String(entry?.id || '').trim();
     const events = Array.isArray(entry.messaging) ? entry.messaging : [];
     for (const event of events) {
-      if (event.message?.is_echo) continue;
+      if (event.message?.is_echo) {
+        if (!isInstagram && event.recipient?.id && event.message?.text) {
+          const echoMid = String(event.message.mid || '').trim();
+          const echoText = String(event.message.text || '').trim();
+          if (
+            echoText &&
+            !wasMessageSentByBot(echoMid) &&
+            !isPageSystemNoiseMessage(echoText)
+          ) {
+            const echoKey = echoMid ? `echo:${echoMid}` : '';
+            if (!echoKey || !processedMessageMids.has(echoKey)) {
+              if (echoKey) markMessageMidProcessed(echoKey);
+              recordPageAdminEchoMessage(String(event.recipient.id), echoText);
+              console.log(`[Webhook] Recorded human Page echo for PSID ${event.recipient.id}`);
+            }
+          }
+        }
+        continue;
+      }
       if (isInstagram) {
         const senderId = String(event?.sender?.id || '').trim();
         if (!senderId) continue;
@@ -988,11 +1016,17 @@ async function handleMessagingEvent(event, { channel = 'facebook' } = {}) {
     if (event.message) {
       const text = event.message.text || '';
       const attachments = event.message.attachments || [];
-      if (!text && (!Array.isArray(attachments) || attachments.length === 0)) return;
+      const replyToMid = event.message.reply_to?.mid || '';
+      const quotedText = replyToMid
+        ? await fetchQuotedMessageText(replyToMid, { channel }).catch(() => null)
+        : null;
+      if (!text && !quotedText && (!Array.isArray(attachments) || attachments.length === 0)) return;
       await handleIncomingCustomerMessage({
         psid,
         text,
         attachments,
+        mid: event.message.mid || '',
+        quotedText: quotedText || '',
       });
     } else if (event.postback?.payload) {
       const payload = String(event.postback.payload);

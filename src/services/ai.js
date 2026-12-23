@@ -21,6 +21,7 @@ import {
   sendImageUrl,
   isInstagramRecipient,
   truncateText,
+  fetchRecentThreadMessages,
 } from './messenger.js';
 import { sendTelegramMessage, sendTelegramPhoto } from './telegram.js';
 import {
@@ -82,10 +83,10 @@ export function clearConversationState() {
   pendingDebounces.clear();
 }
 
-const MAX_HISTORY_MESSAGES = 12;
+const MAX_HISTORY_MESSAGES = 30;
 const MAX_TOOL_ROUNDS = 5;
 
-// Lưu lịch sử 12 tin nhắn gần nhất theo từng sender PSID
+// Lưu lịch sử 30 tin nhắn gần nhất theo từng sender PSID (tự khôi phục từ Graph API nếu container restart)
 const conversationHistory = new Map();
 // Các booking đang chờ quản lý xác nhận biên lai (không bị auto-cleanup hủy)
 export const pendingReceiptBookings = new Set();
@@ -169,7 +170,12 @@ function buildSystemInstruction(psid) {
     '- Văn phong NGẮN GỌN, TỰ NHIÊN NHƯ NHÂN VIÊN FANPAGE THẬT: Trả lời thẳng vào thông tin trong 1–4 dòng ngắn, gần gũi, nhẹ nhàng. CẤM dùng câu mào đầu/kết thảo mai, rập khuôn kiểu: "Dạ em đã kiểm tra lịch phòng trống...", "Các hạng phòng hiện sẵn sàng:", "Dạ em rất vui vì anh/chị ưng ý...", "không gian rất ấm cúng", "cảnh quan rất thoáng mát". Khi trả lời câu hỏi về chi tiết phòng/tiện ích (cửa kính, hành lang, đậu xe...), chỉ trả lời đúng ý khách hỏi 1–2 câu thật thà, KHÔNG kèm câu gạ chốt đơn ở cuối.',
     '- QUY TẮC XỬ LÝ NGÀY NĂM KẾ TIẾP: Nếu khách nhắn ngày/tháng không ghi năm (ví dụ "16/1 - 18/1") mà ngày đó đã qua so với ngày hiện tại, LUÔN hiểu là ngày của **năm kế tiếp** (ví dụ đang tháng 12/2026 thì 16/1 - 18/1 là `2027-01-16` đến `2027-01-18`). TUYỆT ĐỐI KHÔNG bao giờ báo khách là "ngày nằm trong quá khứ".',
     '- ẨN MÃ PHÒNG NỘI BỘ (`room_id`): Khi trả lời tin nhắn của khách, TUYỆT ĐỐI KHÔNG hiển thị mã `room_id` (như `DON-TC`, `DON-VD`, `DON-LUX`, `DOI-3NG`, `DOI-4NG`, `CANH-QUAN`, `SAN-THUONG`). Chỉ gọi bằng tên hạng phòng (`room_name`, ví dụ: Phòng Tiêu Chuẩn, Phòng View Đồi, Phòng Luxury, Phòng Double Nhỏ, Phòng Double Lớn) hoặc gọi tự nhiên là "cảnh quan/sân thượng của home". Chỉ dùng `room_id` ngầm khi gọi hàm tool.',
-    '- Khi khách hỏi phòng cho N người (kể cả khi khách chưa nói ngày hoặc giờ check-in/check-out): KHÔNG hỏi vặn lại giờ check-in mới chịu kiểm tra. Hãy tự dùng giờ tiêu chuẩn (nhận 14:00 - trả 12:00, nếu chưa có ngày thì kiểm tra hôm nay -> ngày mai) để gọi `check_availability` và BÁO NGAY các hạng phòng trống phù hợp + giá 1 đêm tham khảo cho anh/chị trước.',
+    '- Khi khách hỏi phòng cho N người mà **TOÀN BỘ lịch sử trò chuyện (kể cả tin khách nhấn Reply) hoàn toàn chưa từng nhắc tới ngày/tháng nào**: KHÔNG hỏi vặn lại giờ check-in mới chịu kiểm tra. Hãy tạm kiểm tra hôm nay -> ngày mai (14:00 - 12:00) để gọi `check_availability` và báo **giá 1 đêm tham khảo** (ghi rõ là giá tham khảo theo đêm) trước.',
+    '- QUY TẮC HIỂU ĐÚNG NGÀY KHÁCH HỎI & CẤM TỰ GÁN NGÀY HÔM NAY KHI CHỐT ĐƠN (CỰC KỲ QUAN TRỌNG):',
+    '  + Dạng khoảng ngày dùng dấu gạch ngang / "từ ... đến ..." (ví dụ `"26-28/12"`, `"16/1 - 18/1"`): nhận phòng 14:00 ngày đầu, trả phòng 12:00 ngày cuối (`26/12` -> `28/12` = 2 đêm).',
+    '  + Dạng liệt kê ngày/đêm bằng dấu phẩy hoặc chữ "đêm" (ví dụ `"ngày 26,27/12"`, `"đêm 26, 27/12"`, `"3 đêm 29 30 31"`): hiểu đó là **các đêm lưu trú** — ví dụ `"ngày 26,27/12"` là ở đêm 26 và đêm 27/12 (2 đêm) → nhận phòng `26/12 14:00`, trả phòng `28/12 12:00`.',
+    '  + Nếu trong lịch sử có dòng `[Nhân viên lễ tân Page nhắn]: ...` chốt ngày với khách (ví dụ *"Dạ em chốt mình ngày 26-28 nhen"*), hoặc khách nhấn trả lời tin nhắn cũ (`[Khách nhấn trả lời tin nhắn trước đó: "..."]`), BẮT BUỘC ưu tiên đúng ngày đã thống nhất đó.',
+    '  + Trước khi gọi `create_booking_and_qr`: BẮT BUỘC rà lại toàn bộ lịch sử để lấy đúng `check_in` / `check_out` khách đã chọn. **TUYỆT ĐỐI KHÔNG BAO GIỜ** tự lấy ngày hôm nay (`today`) để tạo đơn giữ phòng khi khách chưa hề yêu cầu đặt hôm nay — nếu lịch sử thực sự chưa có ngày đi, hãy hỏi lại ngày nhận và ngày trả phòng trước!',
     '- Khi khách muốn xem phòng hoặc đặt phòng, hãy gọi `check_availability` trước, không bao giờ tự bịa giá hoặc tình trạng phòng.',
     '- Quy tắc kiểm tra TOÀN BỘ khoảng ngày lưu trú (BẮT BUỘC): Khi khách hỏi phòng từ ngày nhận phòng đến ngày trả phòng, PHẢI truyền trọn khoảng thời gian đó trong 1 lần gọi `check_availability` (tuyệt đối KHÔNG tự chia lẻ từng ngày). Nếu khách yêu cầu số lượng phòng cụ thể (ví dụ "cho 4 phòng"), truyền thêm `rooms_needed`.',
     '- BẮT BUỘC GỌI LẠI `check_availability` KHI KHÁCH ĐỔI Ý: Mỗi khi khách thay đổi số lượng người, số lượng phòng, hoặc ngày nhận/trả phòng (ví dụ lượt trước hỏi 8 người, lượt sau đổi thành 10 người), PHẢI gọi lại `check_availability` ngay lập tức — tuyệt đối KHÔNG tự cộng nhẩm hoặc lấy kết quả từ tin nhắn cũ.',
@@ -1470,26 +1476,136 @@ async function classifyImageAsReceipt(imageData, captionText = '') {
   }
 }
 
+function isTextOnlyParts(parts) {
+  return (
+    Array.isArray(parts) &&
+    parts.length > 0 &&
+    parts.every((p) => p && typeof p.text === 'string' && !p.inlineData && !p.functionCall && !p.functionResponse)
+  );
+}
+
+function normalizeGeminiHistory(entries = []) {
+  const merged = [];
+  for (const entry of entries) {
+    if (!entry || (entry.role !== 'user' && entry.role !== 'model')) continue;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === entry.role && isTextOnlyParts(prev.parts) && isTextOnlyParts(entry.parts)) {
+      const prevText = prev.parts.map((p) => p.text).join('\n');
+      const curText = entry.parts.map((p) => p.text).join('\n');
+      prev.parts = [{ text: `${prevText}\n${curText}` }];
+    } else {
+      merged.push({
+        role: entry.role,
+        parts: Array.isArray(entry.parts) ? entry.parts.map((p) => ({ ...p })) : [],
+      });
+    }
+  }
+
+  const sliced =
+    merged.length > MAX_HISTORY_MESSAGES ? merged.slice(-MAX_HISTORY_MESSAGES) : merged;
+
+  if (sliced.length > 0 && sliced[0].role === 'model') {
+    sliced.unshift({
+      role: 'user',
+      parts: [{ text: '[Bắt đầu phiên hỗ trợ khách hàng]' }],
+    });
+  }
+
+  return sliced;
+}
+
 function appendHistory(psid, entry) {
   const history = conversationHistory.get(psid) || [];
   history.push(entry);
   if (history.length > MAX_HISTORY_MESSAGES) {
-    conversationHistory.set(psid, history.slice(-MAX_HISTORY_MESSAGES));
+    conversationHistory.set(psid, normalizeGeminiHistory(history.slice(-MAX_HISTORY_MESSAGES)));
   } else {
     conversationHistory.set(psid, history);
   }
 }
 
+export function getConversationHistorySnapshot(psid) {
+  return (conversationHistory.get(String(psid)) || []).map((entry) => ({
+    role: entry.role,
+    parts: (entry.parts || []).map((p) => ({ ...p })),
+  }));
+}
+
+/**
+ * Record a message sent manually by a human Page admin via Meta Business Suite / Inbox
+ * so the AI stays aware of dates or commitments already confirmed by staff.
+ */
+export function recordPageAdminEchoMessage(psid, text) {
+  const key = String(psid || '').trim();
+  const clean = String(text || '').trim();
+  if (!key || !clean) return;
+  const taggedText = `[Nhân viên lễ tân Page nhắn]: ${clean}`;
+  const history = conversationHistory.get(key) || [];
+  history.push({ role: 'model', parts: [{ text: taggedText }] });
+  conversationHistory.set(key, normalizeGeminiHistory(history));
+}
+
+/**
+ * Hydrate in-memory conversationHistory from Meta Conversations API when empty
+ * (e.g. after a Cloud Run container cold start / restart / deploy).
+ */
+export async function ensureConversationHistoryHydrated(
+  psid,
+  { excludeMids = [], incomingText = '' } = {}
+) {
+  const key = String(psid || '').trim();
+  if (!key) return;
+  const existing = conversationHistory.get(key) || [];
+  if (existing.length > 0) return;
+
+  const recent = await fetchRecentThreadMessages(key, { limit: 24 }).catch((err) => {
+    console.warn(`[AI] History hydration failed for ${key}:`, err.message);
+    return [];
+  });
+  if (!Array.isArray(recent) || recent.length === 0) return;
+
+  const excludedSet = new Set((excludeMids || []).map((m) => String(m || '').trim()).filter(Boolean));
+  let filtered = recent.filter((m) => !m.mid || !excludedSet.has(m.mid));
+
+  // Fallback dedupe if caller did not supply mid: avoid duplicating the exact incoming text sent seconds ago
+  const cleanIncoming = String(incomingText || '').trim();
+  if (excludedSet.size === 0 && cleanIncoming && filtered.length > 0) {
+    const last = filtered[filtered.length - 1];
+    if (
+      last.role === 'user' &&
+      last.text === cleanIncoming &&
+      nowMs() - last.createdTimeMs <= 30000
+    ) {
+      filtered = filtered.slice(0, -1);
+    }
+  }
+
+  if (filtered.length === 0) return;
+
+  const entries = filtered.map((m) => ({
+    role: m.role,
+    parts: [{ text: m.text }],
+  }));
+  conversationHistory.set(key, normalizeGeminiHistory(entries));
+  console.log(`[AI] Hydrated ${filtered.length} recent thread messages for PSID ${key}`);
+}
+
 /**
  * Main entry point for incoming Facebook Messenger customer messages.
  */
-async function processSingleCustomerTurn({ psid, text = '', attachments = [] }) {
+async function processSingleCustomerTurn({ psid, text = '', attachments = [], excludeMids = [] }) {
   return withPsidLock(psid, async () => {
     // 1. Kiểm tra bot_paused_until trước khi gọi Gemini
     if (await isBotPausedForCustomer(psid)) {
       console.log(`[AI] Bot paused for PSID ${psid}, skipping auto-reply.`);
       return;
     }
+
+    // 1b. Khôi phục lịch sử hội thoại gần nhất nếu RAM trống (Cloud Run restart / deploy mới)
+    await ensureConversationHistoryHydrated(psid, {
+      excludeMids,
+      incomingText: String(text || '').trim(),
+    });
 
     // 2. Gửi sender_action: typing_on (request độc lập) trước khi xử lý
     await sendTypingOn(psid).catch((err) => {
@@ -1643,26 +1759,46 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [] }) 
  * Main entry point for incoming Facebook Messenger customer messages.
  * Includes per-PSID debounce coalescing so rapid burst messages merge into 1 Gemini turn.
  */
-export async function handleIncomingCustomerMessage({ psid, text = '', attachments = [] }) {
+export async function handleIncomingCustomerMessage({
+  psid,
+  text = '',
+  attachments = [],
+  mid = '',
+  quotedText = '',
+}) {
   if (!psid) return;
   const key = String(psid);
 
+  const cleanText = String(text || '').trim();
+  const cleanQuoted = String(quotedText || '').trim();
+  const composedText = cleanQuoted
+    ? cleanText
+      ? `[Khách nhấn trả lời tin nhắn trước đó: "${cleanQuoted}"]\n${cleanText}`
+      : `[Khách nhấn trả lời tin nhắn trước đó: "${cleanQuoted}"]`
+    : cleanText;
+  const excludeMids = mid ? [String(mid).trim()] : [];
+
   if (messageDebounceMs <= 0) {
-    return processSingleCustomerTurn({ psid: key, text, attachments });
+    return processSingleCustomerTurn({
+      psid: key,
+      text: composedText,
+      attachments,
+      excludeMids,
+    });
   }
 
   return new Promise((resolve, reject) => {
     let bucket = pendingDebounces.get(key);
     if (!bucket) {
-      bucket = { texts: [], attachments: [], resolvers: [], rejecters: [], timer: null };
+      bucket = { texts: [], attachments: [], mids: [], resolvers: [], rejecters: [], timer: null };
       pendingDebounces.set(key, bucket);
     }
 
-    const trimmed = String(text || '').trim();
-    if (trimmed) bucket.texts.push(trimmed);
+    if (composedText) bucket.texts.push(composedText);
     if (Array.isArray(attachments) && attachments.length > 0) {
       bucket.attachments.push(...attachments);
     }
+    if (mid) bucket.mids.push(String(mid).trim());
     bucket.resolvers.push(resolve);
     bucket.rejecters.push(reject);
 
@@ -1672,11 +1808,13 @@ export async function handleIncomingCustomerMessage({ psid, text = '', attachmen
       pendingDebounces.delete(key);
       const mergedText = bucket.texts.join('\n');
       const mergedAttachments = bucket.attachments;
+      const mergedMids = bucket.mids;
       try {
         const result = await processSingleCustomerTurn({
           psid: key,
           text: mergedText,
           attachments: mergedAttachments,
+          excludeMids: mergedMids,
         });
         for (const r of bucket.resolvers) r(result);
       } catch (err) {
