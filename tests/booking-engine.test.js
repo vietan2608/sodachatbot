@@ -23,6 +23,8 @@ import {
   getConversationHistorySnapshot,
   clearConversationState,
   setMessageDebounceMs,
+  setMaxMessageDebounceMs,
+  resetMessageDebounceMs,
   setReceiptClassifier,
   resetReceiptClassifier,
 } from '../src/services/ai.js';
@@ -31,6 +33,11 @@ import {
   resetMessengerHistoryFetcher,
   markBotSentMessageId,
   clearBotSentMessageIds,
+  sanitizeMessengerText,
+  splitMessengerBubbles,
+  computeTypingDelayMs,
+  sendNaturalMessengerReply,
+  setTypingSimulationEnabled,
 } from '../src/services/messenger.js';
 import { advanceMockTime } from '../src/utils/clock.js';
 import { createBookingWithLock } from '../src/services/sheets.js';
@@ -1718,6 +1725,84 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       clearBotSentMessageIds();
       clearProcessedMessageMidsCache();
       clearConversationState();
+    }
+  });
+
+  it('TC39: sanitizes Markdown, splits ||SPLIT|| into max 2 bubbles with sequential typing_on, and enforces debounce cap', async () => {
+    // 1. Clean text sanitizer
+    const dirty = '### Tiêu đề\nDạ **Phòng View Đồi** có giá `600.000đ/đêm` *thoáng lắm*\n* Có thang máy\n* 2*3 khách';
+    const clean = sanitizeMessengerText(dirty);
+    assert.ok(!clean.includes('###'));
+    assert.ok(!clean.includes('**'));
+    assert.ok(!clean.includes('`'));
+    assert.ok(!clean.includes('*thoáng'));
+    assert.ok(clean.includes('- Có thang máy'));
+    assert.ok(clean.includes('2*3 khách'));
+    assert.ok(clean.includes('Phòng View Đồi'));
+
+    // 2. Split max 2 bubbles & drop empty segments
+    const bubbles = splitMessengerBubbles('Bong bóng 1||SPLIT|| ||SPLIT||Bong bóng 2||SPLIT||Bong bóng 3');
+    assert.equal(bubbles.length, 2);
+    assert.equal(bubbles[0], 'Bong bóng 1');
+    assert.equal(bubbles[1], 'Bong bóng 2\n\nBong bóng 3');
+
+    // 3. Typing delay bounds
+    assert.equal(computeTypingDelayMs('hi'), 700);
+    assert.equal(computeTypingDelayMs('a'.repeat(50)), 900);
+    assert.equal(computeTypingDelayMs('a'.repeat(500)), 2200);
+
+    // 4. Sequential typing_on -> text -> typing_on -> text ordering
+    const sb = createHomestaySandbox({ now: DEFAULT_NOW_VN });
+    activeSandbox = sb;
+    setTypingSimulationEnabled(false);
+    try {
+      await sendNaturalMessengerReply('psid_nat', 'Chào mình nha||SPLIT||**Giá phòng** 600k/đêm');
+      const seq = sb.messengerLog.map((e) =>
+        e.payload?.sender_action ? `action:${e.payload.sender_action}` : `text:${e.payload?.message?.text}`
+      );
+      assert.deepEqual(seq, [
+        'action:typing_on',
+        'text:Chào mình nha',
+        'action:typing_on',
+        'text:Giá phòng 600k/đêm',
+      ]);
+
+      // 5. Debounce sliding window + max cap + immediate receipt flush
+      clearConversationState();
+      setMessageDebounceMs(80);
+      setMaxMessageDebounceMs(160);
+      setReceiptClassifier(async () => ({ isReceipt: true, reason: 'mock_receipt' }));
+
+      const start = Date.now();
+      const p1 = handleIncomingCustomerMessage({
+        psid: 'psid_deb',
+        text: 'Shop ơi',
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const p2 = handleIncomingCustomerMessage({
+        psid: 'psid_deb',
+        text: 'đây là bill nha',
+        attachments: [{ type: 'image', payload: { url: 'mock://receipt.png' } }],
+      });
+      await Promise.all([p1, p2]);
+      const elapsed = Date.now() - start;
+      assert.ok(elapsed < 400, `Expected merged attachment flush < 400ms, got ${elapsed}ms`);
+      assert.equal(sb.getMessengerTexts('psid_deb').length, 1);
+      assert.ok(sb.getMessengerTexts('psid_deb')[0].includes('chuyển quản lý kiểm tra'));
+
+      // 6. Pure immediate postback flushes immediately without waiting full debounce
+      const pImm = handleIncomingCustomerMessage({
+        psid: 'psid_imm',
+        text: 'gửi bill',
+        attachments: [{ type: 'image', payload: { url: 'mock://receipt.png' } }],
+        immediate: true,
+      });
+      await pImm;
+      assert.equal(sb.getMessengerTexts('psid_imm').length, 1);
+    } finally {
+      setTypingSimulationEnabled(true);
+      resetReceiptClassifier();
+      resetMessageDebounceMs();
     }
   });
 });

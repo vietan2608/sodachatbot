@@ -44,7 +44,7 @@ const MAX_SENT_PRIVATE_REPLY_CACHE = 5000;
 const sentPrivateReplyCommentIds = new Set();
 const MAX_PROCESSED_MIDS_CACHE = 5000;
 const processedMessageMids = new Set();
-const META_WEBHOOK_WAIT_MS = 15000;
+const META_WEBHOOK_WAIT_MS = 18500;
 const TELEGRAM_WEBHOOK_WAIT_MS = 15000;
 const SEPAY_WEBHOOK_WAIT_MS = 6500;
 
@@ -1038,6 +1038,7 @@ async function handleMessagingEvent(event, { channel = 'facebook' } = {}) {
         psid,
         text: postbackText,
         attachments: [],
+        immediate: true,
       });
     }
   } catch (err) {

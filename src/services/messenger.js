@@ -7,7 +7,54 @@ const MAX_BOT_SENT_MIDS = 5000;
 
 let messengerTransport = null;
 let messengerHistoryFetcher = null;
+let typingSimulationEnabled = true;
 const botSentMessageIds = new Set();
+
+export function setTypingSimulationEnabled(enabled) {
+  typingSimulationEnabled = Boolean(enabled);
+}
+
+/**
+ * Strip accidental Markdown tokens so Facebook Messenger always displays clean natural text.
+ */
+export function sanitizeMessengerText(text) {
+  return String(text ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\|\|\s*SPLIT\s*\|\|/gi, '\n\n')
+    .replace(/```/g, '')
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*\*[ \t]+/gm, '- ')
+    .replace(/\*\*(.*?)\*\*/gs, '$1')
+    .replace(/__(.*?)__/gs, '$1')
+    .replace(/\*\*/g, '')
+    .replace(/__/g, '')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/`/g, '')
+    .replace(/(^|[\s(])\*([^*\n]+?)\*(?=$|[\s.,!?;:)])/g, '$1$2')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Split a model reply on `||SPLIT||` into at most 2 clean, non-empty Messenger bubbles.
+ */
+export function splitMessengerBubbles(rawText) {
+  const rawParts = String(rawText ?? '')
+    .split(/\|\|\s*SPLIT\s*\|\|/i)
+    .map((part) => sanitizeMessengerText(part))
+    .filter(Boolean);
+
+  if (rawParts.length <= 2) return rawParts;
+  return [rawParts[0], rawParts.slice(1).join('\n\n')];
+}
+
+/**
+ * Natural human typing delay scaled by message length, clamped to [700ms, 2200ms].
+ */
+export function computeTypingDelayMs(text) {
+  const len = String(text ?? '').length;
+  return Math.min(Math.max(len * 18, 700), 2200);
+}
 
 export function setMessengerTransport(fn) {
   messengerTransport = typeof fn === 'function' ? fn : null;
@@ -325,14 +372,36 @@ export async function sendTypingOn(psid) {
  */
 export async function sendText(psid, text) {
   const { channel, id } = parseRecipient(psid);
+  const cleanText = sanitizeMessengerText(text);
+  if (!cleanText) return null;
   const payload = {
     recipient: { id },
     ...(channel === 'facebook' ? { messaging_type: 'RESPONSE' } : {}),
     message: {
-      text: String(text),
+      text: cleanText,
     },
   };
   return callSendApi(payload, { channel });
+}
+
+/**
+ * Send a model reply as 1-2 natural Messenger chat bubbles with sequential typing_on pacing.
+ */
+export async function sendNaturalMessengerReply(psid, rawText) {
+  const bubbles = splitMessengerBubbles(rawText);
+  const results = [];
+  for (const bubble of bubbles) {
+    await sendTypingOn(psid).catch((err) => {
+      console.warn('[Messenger] typing_on failed:', err.message);
+    });
+    if (typingSimulationEnabled) {
+      const delayMs = computeTypingDelayMs(bubble);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+    const res = await sendText(psid, bubble);
+    results.push(res);
+  }
+  return results;
 }
 
 /**

@@ -51,8 +51,8 @@ const SCENARIOS = [
 
         const replies = sb.getMessengerTexts(psid);
         const typing = sb.getMessengerTypingActions(psid);
-        assert(typing.length === 1, `Expected 1 typing_on after debounce, got ${typing.length}`);
-        assert(replies.length === 1, `Expected 1 consolidated reply after burst, got ${replies.length}`);
+        assert(typing.length >= 1 && typing.length <= 3, `Expected 1-3 typing_on after debounce, got ${typing.length}`);
+        assert(replies.length >= 1 && replies.length <= 2, `Expected 1-2 consolidated bubbles after burst, got ${replies.length}`);
         assert(sb.getTabObjects('BOOKINGS').length === 0, 'Should not create booking yet');
         const fullText = replies.join('\n').toLowerCase();
         assert(

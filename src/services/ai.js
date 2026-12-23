@@ -14,6 +14,7 @@ import {
 import {
   sendTypingOn,
   sendText,
+  sendNaturalMessengerReply,
   sendMultipleImages,
   sendMultipleVideos,
   sendGenericCarousel,
@@ -41,13 +42,37 @@ import {
 } from '../utils/availability.js';
 import { nowMs, nowDate } from '../utils/clock.js';
 
+const DEFAULT_MESSAGE_DEBOUNCE_MS = 2500;
+const DEFAULT_MAX_DEBOUNCE_MS = 6000;
 let mediaFetcher = null;
 let receiptClassifier = null;
-let messageDebounceMs = Number(process.env.MESSAGE_DEBOUNCE_MS || 350);
+let messageDebounceMs =
+  process.env.MESSAGE_DEBOUNCE_MS !== undefined
+    ? Math.max(0, Number(process.env.MESSAGE_DEBOUNCE_MS) || 0)
+    : DEFAULT_MESSAGE_DEBOUNCE_MS;
+let maxMessageDebounceMs =
+  process.env.MESSAGE_MAX_DEBOUNCE_MS !== undefined
+    ? Math.max(0, Number(process.env.MESSAGE_MAX_DEBOUNCE_MS) || 0)
+    : DEFAULT_MAX_DEBOUNCE_MS;
 const pendingDebounces = new Map();
 
 export function setMessageDebounceMs(ms) {
   messageDebounceMs = Math.max(0, Number(ms) || 0);
+}
+
+export function setMaxMessageDebounceMs(ms) {
+  maxMessageDebounceMs = Math.max(0, Number(ms) || 0);
+}
+
+export function resetMessageDebounceMs() {
+  messageDebounceMs =
+    process.env.MESSAGE_DEBOUNCE_MS !== undefined
+      ? Math.max(0, Number(process.env.MESSAGE_DEBOUNCE_MS) || 0)
+      : DEFAULT_MESSAGE_DEBOUNCE_MS;
+  maxMessageDebounceMs =
+    process.env.MESSAGE_MAX_DEBOUNCE_MS !== undefined
+      ? Math.max(0, Number(process.env.MESSAGE_MAX_DEBOUNCE_MS) || 0)
+      : DEFAULT_MAX_DEBOUNCE_MS;
 }
 
 export function setMediaFetcher(fn) {
@@ -129,6 +154,14 @@ function getGeminiModel() {
   return process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 }
 
+function loadPersonaPrompt() {
+  const personaPath = path.resolve(process.cwd(), 'src/prompts/persona_prompt.md');
+  if (fs.existsSync(personaPath)) {
+    return fs.readFileSync(personaPath, 'utf8');
+  }
+  return '';
+}
+
 function loadKnowledgeBase() {
   const candidates = ['Knowledge_base.md', 'knowledge_base.md'];
   for (const filename of candidates) {
@@ -155,10 +188,13 @@ function getCurrentVnTimeString() {
 }
 
 function buildSystemInstruction(psid) {
+  const persona = loadPersonaPrompt();
   const kb = loadKnowledgeBase();
   const vnNow = getCurrentVnTimeString();
 
   return [
+    persona,
+    '',
     kb,
     '',
     '# NGỮ CẢNH HỆ THỐNG HIỆN TẠI',
@@ -166,8 +202,7 @@ function buildSystemInstruction(psid) {
     `- Sender PSID của khách đang nhắn: ${psid}`,
     `- Kênh khách đang nhắn: ${isInstagramRecipient(psid) ? 'Instagram DM' : 'Facebook Messenger'}`,
     '- Khi gọi tool `create_booking_and_qr` hoặc `request_human_support`, luôn truyền đúng `psid` này.',
-    '- Xưng hô THỐNG NHẤT: Luôn gọi khách là "anh/chị" và tự xưng là "em" trong mọi câu trả lời (không dùng "bạn", "mình" hay "quý khách").',
-    '- Văn phong NGẮN GỌN, TỰ NHIÊN NHƯ NHÂN VIÊN FANPAGE THẬT: Trả lời thẳng vào thông tin trong 1–4 dòng ngắn, gần gũi, nhẹ nhàng. CẤM dùng câu mào đầu/kết thảo mai, rập khuôn kiểu: "Dạ em đã kiểm tra lịch phòng trống...", "Các hạng phòng hiện sẵn sàng:", "Dạ em rất vui vì anh/chị ưng ý...", "không gian rất ấm cúng", "cảnh quan rất thoáng mát". Khi trả lời câu hỏi về chi tiết phòng/tiện ích (cửa kính, hành lang, đậu xe...), chỉ trả lời đúng ý khách hỏi 1–2 câu thật thà, KHÔNG kèm câu gạ chốt đơn ở cuối.',
+    '- QUAN TRỌNG VỀ GIỌNG VĂN & ĐỊNH DẠNG: Tuân thủ tuyệt đối `persona_prompt.md` — xưng hô linh hoạt khớp theo cách khách xưng (anh/chị → em; mình/chưa rõ → em/tụi em gọi mình; cô/chú → con/cháu), KHÔNG dùng Markdown (`**`, `*`, `###`, `` ` ``), KHÔNG dùng từ ngữ mùi AI ("Vui lòng cung cấp", "Khả dụng", "Theo kiểm tra", "Dựa trên dữ liệu hệ thống", "Tuyệt vời!", "Xin lưu ý rằng"), tối đa 2 câu hỏi (`?`) mỗi lượt, có thể tách đúng 1 lần `||SPLIT||` khi có 2 luồng ý rõ ràng.',
     '- QUY TẮC XỬ LÝ NGÀY NĂM KẾ TIẾP: Nếu khách nhắn ngày/tháng không ghi năm (ví dụ "16/1 - 18/1") mà ngày đó đã qua so với ngày hiện tại, LUÔN hiểu là ngày của **năm kế tiếp** (ví dụ đang tháng 12/2026 thì 16/1 - 18/1 là `2027-01-16` đến `2027-01-18`). TUYỆT ĐỐI KHÔNG bao giờ báo khách là "ngày nằm trong quá khứ".',
     '- ẨN MÃ PHÒNG NỘI BỘ (`room_id`): Khi trả lời tin nhắn của khách, TUYỆT ĐỐI KHÔNG hiển thị mã `room_id` (như `DON-TC`, `DON-VD`, `DON-LUX`, `DOI-3NG`, `DOI-4NG`, `CANH-QUAN`, `SAN-THUONG`). Chỉ gọi bằng tên hạng phòng (`room_name`, ví dụ: Phòng Tiêu Chuẩn, Phòng View Đồi, Phòng Luxury, Phòng Double Nhỏ, Phòng Double Lớn) hoặc gọi tự nhiên là "cảnh quan/sân thượng của home". Chỉ dùng `room_id` ngầm khi gọi hàm tool.',
     '- Khi khách hỏi phòng cho N người mà **TOÀN BỘ lịch sử trò chuyện (kể cả tin khách nhấn Reply) hoàn toàn chưa từng nhắc tới ngày/tháng nào**: KHÔNG hỏi vặn lại giờ check-in mới chịu kiểm tra. Hãy tạm kiểm tra hôm nay -> ngày mai (14:00 - 12:00) để gọi `check_availability` và báo **giá 1 đêm tham khảo** (ghi rõ là giá tham khảo theo đêm) trước.',
@@ -1008,8 +1043,8 @@ export async function toolSendRoomPhotos({ room_id }, psid) {
     sent_videos: sentVideosCount,
     sent_card: sentCard,
     instruction_note: isGallery
-      ? `Đã gửi hình ảnh/video thực tế ${galleryLabel} (${room.room_name || room.room_id}) của SODA HOUSE. CHỈ giới thiệu 1 câu ngắn gọn, tự nhiên (ví dụ: "Dạ em gửi anh/chị xem hình ${galleryLabel} của home ạ.") rồi hỏi nhẹ nhàng anh/chị có muốn tham khảo thêm hạng phòng nào không — TUYỆT ĐỐI KHÔNG hối chốt phòng và KHÔNG hiển thị mã CANH-QUAN hay SAN-THUONG.`
-      : 'Đã gửi hình/video thực tế của phòng. CHỈ giới thiệu 1 câu ngắn gọn rồi hỏi: "Anh/chị có muốn tham khảo thêm phòng nào nữa không ạ?" — TUYỆT ĐỐI KHÔNG hỏi khách có muốn chốt/đặt phòng luôn không.',
+      ? `Đã gửi hình ảnh/video thực tế ${galleryLabel} (${room.room_name || room.room_id}) của SODA HOUSE. Giới thiệu 1 câu ngắn gọn, tự nhiên (vd: "Dạ em gửi mình xem hình ${galleryLabel} của home ạ.") rồi hỏi nhẹ xem khách có muốn tham khảo thêm hạng phòng nào không — KHÔNG hối chốt phòng, KHÔNG dùng Markdown và KHÔNG hiển thị mã CANH-QUAN hay SAN-THUONG.`
+      : 'Đã gửi hình/video thực tế của phòng. Giới thiệu 1 câu ngắn gọn rồi hỏi nhẹ khách có muốn tham khảo thêm phòng nào nữa không ạ (không hối chốt/đặt phòng luôn, không dùng Markdown).',
   };
 }
 
@@ -1210,7 +1245,7 @@ export async function toolCreateBookingAndQr({
     bank_account_name: bankAccountName,
     required_transfer_content: transferContent,
     instruction_note:
-      `Ảnh QR đã được gửi. Hãy trả lời 1 tin nhắn ngắn gọn gồm: Tên - SĐT, Hạng phòng, Ngày nhận - trả (${booking.nights} đêm), Tổng tiền ${formatVnd(booking.total_price)}, Cọc 50% là ${formatVnd(booking.deposit_amount)}, Tên ngân hàng, Số TK, Chủ TK, hạn giữ chỗ 30 phút, và yêu cầu ghi nội dung chuyển khoản là: ${transferContent}`,
+      `Ảnh QR đã được gửi. Hãy trả lời ấm áp, tự nhiên kiểu lễ tân (KHÔNG dùng Markdown **, ###, backtick; có thể tách đúng 1 lần ||SPLIT||) gồm: Tên - SĐT, Hạng phòng, Ngày nhận - trả (${booking.nights} đêm), Tổng tiền ${formatVnd(booking.total_price)}, Cọc 50% là ${formatVnd(booking.deposit_amount)}, Tên ngân hàng, Số TK, Chủ TK, hạn giữ chỗ 30 phút, và nhắn khách ghi nội dung chuyển khoản là: ${transferContent}`,
   };
 }
 
@@ -1642,7 +1677,7 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
 
       if (hasReceipt) {
         const ackText =
-          'Dạ em nhận được ảnh chuyển khoản của anh/chị rồi ạ, để em chuyển quản lý kiểm tra tài khoản rồi báo lại anh/chị ngay nhé.';
+          'Dạ em nhận được ảnh bill mình gửi rồi nha, em chuyển quản lý kiểm tra ngân hàng ít phút rồi nhắn xác nhận giữ phòng ngay cho mình nhé ☕';
         recentReceiptAckAt.set(psid, nowMs());
         appendHistory(psid, {
           role: 'user',
@@ -1750,14 +1785,16 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
         role: 'model',
         parts: [{ text: finalReplyText }],
       });
-      await sendText(psid, finalReplyText);
+      await sendNaturalMessengerReply(psid, finalReplyText);
     }
   });
 }
 
 /**
  * Main entry point for incoming Facebook Messenger customer messages.
- * Includes per-PSID debounce coalescing so rapid burst messages merge into 1 Gemini turn.
+ * Includes per-PSID sliding-window debounce (default 2500ms, max cap 6000ms)
+ * so rapid burst messages merge into 1 Gemini turn, while attachments/postbacks
+ * flush promptly.
  */
 export async function handleIncomingCustomerMessage({
   psid,
@@ -1765,6 +1802,7 @@ export async function handleIncomingCustomerMessage({
   attachments = [],
   mid = '',
   quotedText = '',
+  immediate = false,
 }) {
   if (!psid) return;
   const key = String(psid);
@@ -1777,6 +1815,7 @@ export async function handleIncomingCustomerMessage({
       : `[Khách nhấn trả lời tin nhắn trước đó: "${cleanQuoted}"]`
     : cleanText;
   const excludeMids = mid ? [String(mid).trim()] : [];
+  const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
 
   if (messageDebounceMs <= 0) {
     return processSingleCustomerTurn({
@@ -1788,14 +1827,23 @@ export async function handleIncomingCustomerMessage({
   }
 
   return new Promise((resolve, reject) => {
+    const nowWallMs = Date.now();
     let bucket = pendingDebounces.get(key);
     if (!bucket) {
-      bucket = { texts: [], attachments: [], mids: [], resolvers: [], rejecters: [], timer: null };
+      bucket = {
+        texts: [],
+        attachments: [],
+        mids: [],
+        resolvers: [],
+        rejecters: [],
+        timer: null,
+        firstReceivedAt: nowWallMs,
+      };
       pendingDebounces.set(key, bucket);
     }
 
     if (composedText) bucket.texts.push(composedText);
-    if (Array.isArray(attachments) && attachments.length > 0) {
+    if (hasAttachments) {
       bucket.attachments.push(...attachments);
     }
     if (mid) bucket.mids.push(String(mid).trim());
@@ -1803,6 +1851,13 @@ export async function handleIncomingCustomerMessage({
     bucket.rejecters.push(reject);
 
     if (bucket.timer) clearTimeout(bucket.timer);
+
+    const remainingMaxMs = Math.max(0, maxMessageDebounceMs - (nowWallMs - bucket.firstReceivedAt));
+    const delayMs = immediate
+      ? 0
+      : hasAttachments || bucket.attachments.length > 0
+        ? Math.min(150, messageDebounceMs, remainingMaxMs)
+        : Math.min(messageDebounceMs, remainingMaxMs);
 
     bucket.timer = setTimeout(async () => {
       pendingDebounces.delete(key);
@@ -1820,6 +1875,6 @@ export async function handleIncomingCustomerMessage({
       } catch (err) {
         for (const rej of bucket.rejecters) rej(err);
       }
-    }, messageDebounceMs);
+    }, delayMs);
   });
 }

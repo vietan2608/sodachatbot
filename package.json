@@ -11,6 +11,7 @@
     "test:logic": "node --test src/utils/availability.test.js",
     "test:engine": "node --test tests/booking-engine.test.js",
     "test:sim": "node scripts/simulate-conversations.js",
+    "test:tone": "node scripts/test-human-tone.js",
     "upload-images": "node scripts/upload-room-images.js"
   },
   "dependencies": {

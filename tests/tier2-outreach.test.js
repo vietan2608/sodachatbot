@@ -20,7 +20,7 @@ import {
   processMessengerWebhook,
 } from '../src/server.js';
 import { setSheetsAdapter, resetSheetsAdapter } from '../src/services/sheets.js';
-import { setMessageDebounceMs } from '../src/services/ai.js';
+import { setMessageDebounceMs, resetMessageDebounceMs } from '../src/services/ai.js';
 import {
   DEFAULT_TIER2_DM_MESSAGE,
   classifyCommentTier,
@@ -450,6 +450,6 @@ test('processMessengerWebhook deduplicates repeated Meta event.message.mid deliv
   } finally {
     resetSheetsAdapter();
     clearProcessedMessageMidsCache();
-    setMessageDebounceMs(350);
+    resetMessageDebounceMs();
   }
 });
