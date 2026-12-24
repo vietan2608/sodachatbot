@@ -13,6 +13,7 @@ import {
   evaluateStayAvailability,
   matchTargetRooms,
   calculateStayPrice,
+  ROOM_MATTRESS_POLICIES,
 } from '../src/utils/availability.js';
 import {
   toolCheckAvailability,
@@ -29,6 +30,8 @@ import {
   resetReceiptClassifier,
   detectReplyViolations,
   verifyAndPolishReply,
+  isClosingCourtesyMessage,
+  markCourtesyAckSent,
 } from '../src/services/ai.js';
 import {
   setMessengerHistoryFetcher,
@@ -2138,5 +2141,260 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       resetReceiptClassifier();
       resetMessageDebounceMs();
     }
+  });
+
+  it('TC43: enforces accurate double room capacities (DOI-4NG=5, DOI-3NG=4/5) and catches WRONG_DOUBLE_ROOM_CAPACITY', async () => {
+    assert.ok(ROOM_MATTRESS_POLICIES['DOI-4NG'].policy_note.includes('5 người lớn'));
+    assert.ok(ROOM_MATTRESS_POLICIES['DOI-4NG'].policy_note.includes('3m6'));
+    assert.ok(ROOM_MATTRESS_POLICIES['DOI-3NG'].policy_note.includes('4 người lớn'));
+    assert.ok(ROOM_MATTRESS_POLICIES['DOI-3NG'].policy_note.includes('5 người lớn'));
+
+    useSandbox({
+      rooms: [
+        {
+          room_id: 'DOI-3NG',
+          room_name: 'Phòng Double Nhỏ',
+          max_guests: '4',
+          total_units: '1',
+          price_weekday: '700.000 ₫',
+          price_weekend: '700.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          description: '2 nệm 1m2 ghép thành 1 nệm 2m4',
+        },
+        {
+          room_id: 'DOI-4NG',
+          room_name: 'Phòng Doulbe Lớn',
+          max_guests: '5',
+          total_units: '1',
+          price_weekday: '800.000 ₫',
+          price_weekend: '800.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          description: '2 nệm 1m8 ghép thành nệm 3m6',
+        },
+      ],
+    });
+
+    const avail = await toolCheckAvailability({
+      check_in: '2027-01-08 14:00',
+      check_out: '2027-01-10 12:00',
+      guests: 4,
+    });
+    assert.equal(avail.available_count, 2);
+    const small = avail.available_rooms.find((r) => r.room_id === 'DOI-3NG');
+    const large = avail.available_rooms.find((r) => r.room_id === 'DOI-4NG');
+    assert.equal(small.max_guests, 4);
+    assert.equal(small.max_guests_with_extra_mattress, 5);
+    assert.ok(small.description.includes('2m4'));
+    assert.equal(large.max_guests, 5);
+    assert.equal(large.max_guests_with_extra_mattress, 5);
+    assert.equal(large.room_name, 'Phòng Double Lớn');
+    assert.ok(large.description.includes('3m6'));
+
+    const badDraft =
+      'Dạ Phòng Double Nhỏ ở tối đa 5 người, còn Phòng Double Lớn thì không lót thêm nệm nên ở chuẩn 2 người lớn ạ.';
+    const violations = detectReplyViolations('Phòng Double ngủ được tối đa mấy người?', badDraft);
+    assert.ok(violations.some((v) => v.code === 'WRONG_DOUBLE_ROOM_CAPACITY'));
+
+    let rewrites = 0;
+    const polished = await verifyAndPolishReply(
+      'Phòng Double ngủ được tối đa mấy người?',
+      badDraft,
+      {},
+      async () => {
+        rewrites += 1;
+        return 'Dạ Phòng Double Nhỏ (nệm 2m4) chuẩn 4 người lớn, lót thêm nệm ở tối đa 5 người lớn ạ. Còn Phòng Double Lớn (nệm 3m6) chuẩn và tối đa 5 người lớn, không cần lót thêm nệm nha.';
+      }
+    );
+    assert.equal(rewrites, 1);
+    assert.equal(polished.rewritten, true);
+    assert.ok(polished.text.includes('5 người lớn'));
+  });
+
+  it('TC44: toolSendRoomPhotos sends ALL bookable rooms or multiple room_ids sequentially with room labels before each group', async () => {
+    const sb = useSandbox({
+      rooms: [
+        {
+          room_id: 'DON-VD',
+          room_name: 'Phòng View Đồi',
+          max_guests: '2',
+          total_units: '3',
+          price_weekday: '600.000 ₫',
+          price_weekend: '600.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          image_attachment_ids: '101,102,103,104',
+          video_attachment_ids: '901',
+        },
+        {
+          room_id: 'DON-LUX',
+          room_name: 'Phòng Luxury',
+          max_guests: '2',
+          total_units: '1',
+          price_weekday: '750.000 ₫',
+          price_weekend: '750.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          image_attachment_ids: '201,202',
+          video_attachment_ids: '902',
+        },
+        {
+          room_id: 'DOI-4NG',
+          room_name: 'Phòng Doulbe Lớn',
+          max_guests: '5',
+          total_units: '1',
+          price_weekday: '800.000 ₫',
+          price_weekend: '800.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          image_attachment_ids: '301,302',
+          video_attachment_ids: '903',
+        },
+        {
+          room_id: 'CANH-QUAN',
+          room_name: 'Cảnh quan & Sân thượng',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '999',
+        },
+      ],
+    });
+
+    // 1. room_id: "ALL" skips CANH-QUAN, sends label BEFORE every room's images & video
+    const allRes = await toolSendRoomPhotos({ room_id: 'ALL' }, 'psid_all_photos');
+    assert.equal(allRes.success, true);
+    assert.equal(allRes.sent_all_rooms, true);
+    assert.equal(allRes.rooms_sent.length, 3);
+    assert.equal(allRes.sent_attachments, 8);
+    assert.equal(allRes.sent_videos, 3);
+    assert.ok(allRes.instruction_note.includes('TUYỆT ĐỐI KHÔNG hỏi "có muốn tham khảo thêm phòng nào nữa không"'));
+
+    const seq = sb.messengerLog
+      .filter((e) => e.type === 'api' && e.payload?.recipient?.id === 'psid_all_photos')
+      .map((e) => {
+        const msg = e.payload?.message || {};
+        if (msg.text) return { kind: 'text', value: msg.text };
+        if (msg.attachment) {
+          return { kind: msg.attachment.type, value: msg.attachment.payload?.attachment_id };
+        }
+        return { kind: 'other' };
+      });
+
+    // Verify exact room-by-room grouping with caption immediately preceding media
+    assert.equal(seq[0].kind, 'text');
+    assert.equal(seq[0].value, 'Phòng View Đồi (600.000đ/đêm - chuẩn 2 khách):');
+    assert.deepEqual(seq.slice(1, 5).map((x) => x.value).sort(), ['101', '102', '103', '104']);
+    assert.equal(seq[5].kind, 'video');
+    assert.equal(seq[5].value, '901');
+
+    assert.equal(seq[6].kind, 'text');
+    assert.equal(
+      seq[6].value,
+      'Phòng Luxury (750.000đ/đêm - chuẩn 2 khách, lót thêm nệm tối đa 4 người lớn):'
+    );
+    assert.deepEqual(seq.slice(7, 9).map((x) => x.value).sort(), ['201', '202']);
+    assert.equal(seq[9].kind, 'video');
+    assert.equal(seq[9].value, '902');
+
+    assert.equal(seq[10].kind, 'text');
+    assert.equal(seq[10].value, 'Phòng Double Lớn (800.000đ/đêm - chuẩn 5 khách):');
+    assert.deepEqual(seq.slice(11, 13).map((x) => x.value).sort(), ['301', '302']);
+    assert.equal(seq[13].kind, 'video');
+    assert.equal(seq[13].value, '903');
+    assert.equal(seq.length, 14);
+
+    // 2. room_ids array sends selected rooms with labels
+    const multiRes = await toolSendRoomPhotos(
+      { room_ids: ['DON-VD', 'DOI-4NG', 'DON-VD'] },
+      'psid_multi_photos'
+    );
+    assert.equal(multiRes.success, true);
+    assert.equal(multiRes.sent_all_rooms, false);
+    assert.equal(multiRes.rooms_sent.length, 2);
+    assert.equal(multiRes.sent_attachments, 6);
+    assert.equal(multiRes.sent_videos, 2);
+    const multiTexts = sb.getMessengerTexts('psid_multi_photos');
+    assert.deepEqual(multiTexts, [
+      'Phòng View Đồi (600.000đ/đêm - chuẩn 2 khách):',
+      'Phòng Double Lớn (800.000đ/đêm - chuẩn 5 khách):',
+    ]);
+
+    // 3. Exact single room ID sends ONLY that room
+    const singleRes = await toolSendRoomPhotos({ room_id: 'DON-VD' }, 'psid_single_vd');
+    assert.equal(singleRes.success, true);
+    assert.equal(singleRes.room_id, 'DON-VD');
+    assert.equal(singleRes.sent_attachments, 4);
+    assert.equal(singleRes.sent_videos, 1);
+    assert.deepEqual(sb.getMessengerTexts('psid_single_vd'), [
+      'Phòng View Đồi (600.000đ/đêm - chuẩn 2 khách):',
+    ]);
+
+    // 4. Vietnamese alias "Phòng Đôi Lớn" resolves strictly to DOI-4NG only
+    const aliasSingleRes = await toolSendRoomPhotos(
+      { room_id: 'Phòng Đôi Lớn' },
+      'psid_single_doi_lon'
+    );
+    assert.equal(aliasSingleRes.success, true);
+    assert.equal(aliasSingleRes.room_id, 'DOI-4NG');
+    assert.equal(aliasSingleRes.sent_attachments, 2);
+    assert.equal(aliasSingleRes.sent_videos, 1);
+    assert.deepEqual(sb.getMessengerTexts('psid_single_doi_lon'), [
+      'Phòng Double Lớn (800.000đ/đêm - chuẩn 5 khách):',
+    ]);
+  });
+
+  it('TC45: catches repeated questions, robotic farewells, verbose courtesy replies, and suppresses duplicate courtesy acks', async () => {
+    useSandbox();
+    setMessageDebounceMs(0);
+
+    // 1. Repeated follow-up question from recentModelReplies
+    const vRepeat = detectReplyViolations(
+      'Cho mình xin ảnh phòng view đồi',
+      'Dạ em gửi video thực tế ạ. Mình có muốn tham khảo thêm phòng nào nữa không ạ?',
+      {
+        recentModelReplies: [
+          'Dạ em gửi video Phòng Double Nhỏ ạ. Mình có muốn tham khảo thêm hình ảnh phòng nào khác không ạ?',
+        ],
+      }
+    );
+    assert.ok(vRepeat.some((v) => v.code === 'REPEATED_QUESTION_OR_FILLER'));
+
+    // 2. Banned robotic farewell phrases + verbose courtesy ack
+    const vFarewell = detectReplyViolations(
+      'Cảm ơn nhé',
+      'Dạ em không có chi ạ. Mình cần hỗ trợ thêm thông tin gì về phòng hay lịch trình ở Đà Lạt, cứ nhắn em bất cứ lúc nào nhé. Chúc mình một ngày làm việc thật nhiều năng lượng ạ!'
+    );
+    const fCodes = new Set(vFarewell.map((v) => v.code));
+    assert.ok(fCodes.has('BANNED_AI_PHRASE'));
+    assert.ok(fCodes.has('VERBOSE_COURTESY_ACK'));
+
+    // Clean short courtesy reply passes with 0 violations
+    const vClean = detectReplyViolations(
+      'Cảm ơn nhé',
+      'Dạ không có chi ạ, cần gì thêm mình cứ nhắn em nha.'
+    );
+    assert.equal(vClean.length, 0);
+
+    // Question without "?" mentioning "tham khảo gia đình" must NOT be treated as closing courtesy
+    assert.equal(
+      isClosingCourtesyMessage('Phòng còn nhiều không để mình tham khảo gia đình'),
+      false
+    );
+    assert.equal(isClosingCourtesyMessage('Mình đã gửi ảnh cho gia đình tham khảo nhé'), true);
+
+    // 3. Duplicate courtesy ack within 25s is suppressed cleanly without sending a second reply
+    const psid = 'psid_courtesy_dup';
+    markCourtesyAckSent(psid);
+    advanceMockTime(4000);
+    await handleIncomingCustomerMessage({ psid, text: 'Cảm ơn nhé' });
+    assert.equal(activeSandbox.getMessengerTexts(psid).length, 0);
+    const hist = getConversationHistorySnapshot(psid);
+    assert.equal(hist.length, 1);
+    assert.equal(hist[0].parts[0].text, 'Cảm ơn nhé');
   });
 });

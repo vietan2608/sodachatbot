@@ -557,12 +557,16 @@ export async function sendImageFromBuffer(
  * @param {string} psid
  * @param {string[]} attachmentIds
  */
-export async function sendMultipleImages(psid, attachmentIds = []) {
+export async function sendMultipleImages(psid, attachmentIds = [], { concurrency = 3 } = {}) {
   const ids = attachmentIds.map((id) => String(id).trim()).filter(Boolean);
+  const step = Math.max(1, Math.floor(Number(concurrency) || 1));
   const results = [];
-  for (const attachmentId of ids) {
-    const res = await sendImageByAttachmentId(psid, attachmentId);
-    results.push(res);
+  for (let i = 0; i < ids.length; i += step) {
+    const chunk = ids.slice(i, i + step);
+    const chunkResults = await Promise.all(
+      chunk.map((attachmentId) => sendImageByAttachmentId(psid, attachmentId))
+    );
+    results.push(...chunkResults);
   }
   return results;
 }

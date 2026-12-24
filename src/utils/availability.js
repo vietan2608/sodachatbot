@@ -45,13 +45,14 @@ export const ROOM_MATTRESS_POLICIES = Object.freeze({
     can_add_extra_mattress: true,
     max_adults_with_extra_mattress: 5,
     policy_note:
-      'Có thể lót thêm 1 nệm 1m2 nên ở tối đa 5 người lớn (có phụ thu 2 người lớn ở thêm).',
+      '2 nệm 1m2 ghép thành nệm 2m4, sức chứa chuẩn 4 người lớn; có thể lót thêm 1 nệm 1m2 dưới sàn để ở tối đa 5 người lớn (có phụ thu người ở thêm).',
   },
   'DOI-4NG': {
     mattress: '2 nệm 1m8 ghép 3m6',
     can_add_extra_mattress: false,
     max_adults_with_extra_mattress: 5,
-    policy_note: 'KHÔNG thể lót thêm nệm.',
+    policy_note:
+      '2 nệm 1m8 ghép thành nệm 3m6, sức chứa chuẩn và tối đa 5 người lớn (KHÔNG lót thêm nệm vì nệm 3m6 đã rất rộng).',
   },
   'DL-VILLA': {
     mattress: '3 phòng ngủ',
