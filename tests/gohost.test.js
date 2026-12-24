@@ -1,0 +1,487 @@
+import { describe, it, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { createHomestaySandbox, DEFAULT_NOW_VN } from './helpers/sandbox.js';
+import {
+  setGohostDisabledForTests,
+  setGohostTransport,
+  resetGohostTransport,
+  verifyGohostWebhookSignature,
+  syncGohostBookingToSheet,
+  syncGohostBookingsWindow,
+  extractGohostIdFromNote,
+} from '../src/services/gohost.js';
+import { toolCheckAvailability } from '../src/services/ai.js';
+import {
+  processGohostWebhook,
+  processSepayWebhook,
+  processTelegramUpdate,
+  clearGohostEventCache,
+} from '../src/server.js';
+import { nowMs } from '../src/utils/clock.js';
+
+const SODA_ROOMS = [
+  {
+    room_id: 'DON-TC',
+    room_name: 'Phòng Tiêu Chuẩn',
+    max_guests: '2',
+    total_units: '3',
+    price_weekday: '450.000',
+    price_weekend: '450.000',
+    deposit_pct: '50',
+    cleaning_buffer_hrs: '2',
+    description: 'Nệm 1m6',
+  },
+  {
+    room_id: 'DON-VD',
+    room_name: 'Phòng View Đồi',
+    max_guests: '2',
+    total_units: '3',
+    price_weekday: '600.000',
+    price_weekend: '600.000',
+    deposit_pct: '50',
+    cleaning_buffer_hrs: '2',
+    description: 'Nệm 1m6, view đồi',
+  },
+  {
+    room_id: 'DOI-3NG',
+    room_name: 'Phòng Double Nhỏ',
+    max_guests: '3',
+    total_units: '1',
+    price_weekday: '700.000',
+    price_weekend: '700.000',
+    deposit_pct: '50',
+    cleaning_buffer_hrs: '2',
+    description: '2 nệm 1m2',
+  },
+];
+
+const MOCK_PROPERTIES_RESPONSE = {
+  data: [
+    {
+      id: 'tenant-soda-1',
+      prefix: 'GOY',
+      title: 'Soda House Đà Lạt',
+      room_types: [
+        {
+          id: 'rt-tc',
+          title: 'Phòng tiêu chuẩn',
+          quantity: 3,
+          rate_plans: [{ id: 'rp-tc', is_default: true, default_rate: 450000 }],
+        },
+        {
+          id: 'rt-vd',
+          title: 'Phòng view đồi',
+          quantity: 3,
+          rate_plans: [{ id: 'rp-vd', is_default: true, default_rate: 600000 }],
+        },
+        {
+          id: 'rt-doi3',
+          title: 'Phòng double nhỏ',
+          quantity: 1,
+          rate_plans: [{ id: 'rp-doi3', is_default: true, default_rate: 700000 }],
+        },
+      ],
+    },
+  ],
+};
+
+let activeSandbox = null;
+const prevWebhookSecret = process.env.GOHOST_WEBHOOK_SECRET;
+
+function setupSandboxWithGohost({ bookings = [], handler } = {}) {
+  clearGohostEventCache();
+  activeSandbox = createHomestaySandbox({
+    now: DEFAULT_NOW_VN,
+    rooms: SODA_ROOMS,
+    bookings,
+    pricingRules: [],
+  });
+  setGohostDisabledForTests(false);
+  const calls = [];
+  setGohostTransport(async (req) => {
+    calls.push(req);
+    if (req.method === 'GET' && req.path === '/properties') {
+      return { status: 200, body: MOCK_PROPERTIES_RESPONSE };
+    }
+    if (handler) {
+      return handler(req, calls);
+    }
+    return { status: 200, body: { success: true, data: {} } };
+  });
+  return { sb: activeSandbox, calls };
+}
+
+afterEach(() => {
+  if (prevWebhookSecret === undefined) delete process.env.GOHOST_WEBHOOK_SECRET;
+  else process.env.GOHOST_WEBHOOK_SECRET = prevWebhookSecret;
+  resetGohostTransport();
+  if (activeSandbox) {
+    activeSandbox.teardown();
+    activeSandbox = null;
+  }
+});
+
+describe('GoHost PMS two-way integration', () => {
+  it('GH01: verifies HMAC-SHA256 webhook signature and rejects forged/expired signatures', () => {
+    setupSandboxWithGohost();
+    const secret = 'whsec_test_secret_123';
+    process.env.GOHOST_WEBHOOK_SECRET = secret;
+    const rawBody = Buffer.from(JSON.stringify({ id: 'evt_1', type: 'webhook.ping' }), 'utf8');
+    const ts = Math.floor(nowMs() / 1000);
+    const validSig = crypto
+      .createHmac('sha256', secret)
+      .update(`${ts}.${rawBody.toString('utf8')}`)
+      .digest('hex');
+
+    assert.equal(verifyGohostWebhookSignature(rawBody, `t=${ts},v1=${validSig}`).ok, true);
+    assert.equal(verifyGohostWebhookSignature(rawBody, `t=${ts},v1=${'0'.repeat(64)}`).ok, false);
+    assert.equal(verifyGohostWebhookSignature(rawBody, `t=${ts - 600},v1=${validSig}`).ok, false);
+    assert.equal(verifyGohostWebhookSignature(rawBody, '').ok, false);
+  });
+
+  it('GH02: Direction 1 webhook syncs multi-room OTA booking into BLOCKED rows, updates, and cancels', async () => {
+    const { sb } = setupSandboxWithGohost();
+
+    // Multi-room Booking.com order consumes 2 of 3 DON-VD units
+    await processGohostWebhook(
+      {
+        id: 'evt_created_1',
+        type: 'booking.created',
+        data: {
+          id: 'GOYOTA001',
+          status: 'new',
+          source_name: 'booking',
+          checkin_date: '2026-12-25',
+          checkout_date: '2026-12-27',
+          customer: { name: 'Khach OTA', phone: '0901112233' },
+          booking_rooms: [
+            {
+              id: 'br-ota-1',
+              room_type: 'Phòng view đồi',
+              checkin_date: '2026-12-25',
+              checkout_date: '2026-12-27',
+              amount: 1200000,
+              occupancy: { adults: 2, children: 0 },
+            },
+            {
+              id: 'br-ota-2',
+              room_type: 'Phòng view đồi',
+              checkin_date: '2026-12-25',
+              checkout_date: '2026-12-27',
+              amount: 1200000,
+              occupancy: { adults: 2, children: 0 },
+            },
+          ],
+        },
+      },
+      { 'x-gohost-event': 'booking.created', 'x-gohost-event-id': 'evt_created_1' }
+    );
+
+    const rowsAfterCreate = sb.getTabObjects('BOOKINGS');
+    assert.equal(rowsAfterCreate.length, 2);
+    assert.ok(rowsAfterCreate.every((r) => r.status === 'BLOCKED' && r.room_id === 'DON-VD' && r.unit_no === ''));
+
+    // Check availability: only 1 of 3 DON-VD units remains free
+    const avail = await toolCheckAvailability({
+      check_in: '2026-12-25 14:00',
+      check_out: '2026-12-27 12:00',
+      guests: 2,
+      room_id: 'DON-VD',
+    });
+    assert.equal(avail.available_rooms[0].available_units.length, 1);
+
+    // Update: drop 1 room & move dates to 28-29/12 -> orphan row auto-cancelled
+    await processGohostWebhook(
+      {
+        id: 'evt_upd_1',
+        type: 'booking.updated',
+        data: {
+          id: 'GOYOTA001',
+          status: 'confirmed',
+          source_name: 'booking',
+          checkin_date: '2026-12-28',
+          checkout_date: '2026-12-29',
+          booking_rooms: [
+            {
+              id: 'br-ota-1',
+              room_type: 'Phòng view đồi',
+              checkin_date: '2026-12-28',
+              checkout_date: '2026-12-29',
+              amount: 600000,
+            },
+          ],
+        },
+      },
+      { 'x-gohost-event': 'booking.updated', 'x-gohost-event-id': 'evt_upd_1' }
+    );
+
+    const rowsAfterUpdate = sb.getTabObjects('BOOKINGS');
+    const r1 = rowsAfterUpdate.find((r) => r.booking_id === 'GH-GOYOTA001-1');
+    const r2 = rowsAfterUpdate.find((r) => r.booking_id === 'GH-GOYOTA001-2');
+    assert.equal(r1.status, 'BLOCKED');
+    assert.ok(r1.check_in.startsWith('2026-12-28'));
+    assert.equal(r2.status, 'CANCELLED');
+
+    // Cancel entire booking
+    await processGohostWebhook(
+      {
+        id: 'evt_cancel_1',
+        type: 'booking.cancelled',
+        data: {
+          id: 'GOYOTA001',
+          status: 'cancelled',
+          source_name: 'booking',
+          booking_rooms: [],
+        },
+      },
+      { 'x-gohost-event': 'booking.cancelled', 'x-gohost-event-id': 'evt_cancel_1' }
+    );
+    assert.equal(sb.getTabObjects('BOOKINGS').find((r) => r.booking_id === 'GH-GOYOTA001-1').status, 'CANCELLED');
+
+    // Duplicate event ID ignored cleanly
+    const dupRes = await processGohostWebhook(
+      { id: 'evt_created_1', type: 'booking.created', data: { id: 'GOYOTA001', booking_rooms: [] } },
+      { 'x-gohost-event': 'booking.created', 'x-gohost-event-id': 'evt_created_1' }
+    );
+    assert.equal(dupRes.duplicate, true);
+  });
+
+  it('GH03: Direction 2 pushes confirmed SePay booking to GoHost and prevents webhook echo duplicate', async () => {
+    const { sb, calls } = setupSandboxWithGohost({
+      bookings: [
+        {
+          booking_id: 'DL261222-FB',
+          psid: 'psid_fb_1',
+          customer_name: 'Nguyen Thu',
+          phone: '0912345678',
+          room_id: 'DON-VD',
+          unit_no: '1',
+          check_in: '2026-12-26 14:00:00',
+          check_out: '2026-12-28 12:00:00',
+          guests: '2',
+          total_amount: '1200000',
+          deposit_amount: '600000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 09:30:00',
+          note: '',
+        },
+      ],
+      handler: (req) => {
+        if (req.method === 'POST' && req.path === '/properties/tenant-soda-1/bookings') {
+          return {
+            status: 201,
+            body: {
+              data: {
+                id: 'GOYNEW123',
+                status: 'new',
+                booking_rooms: [{ id: 'br-new-1' }],
+              },
+            },
+          };
+        }
+        return { status: 200, body: { success: true } };
+      },
+    });
+
+    await processSepayWebhook({
+      id: 88001,
+      gateway: 'MBBank',
+      transferType: 'in',
+      transferAmount: 600000,
+      transferContent: 'Nguyen Thu 0912345678',
+    });
+
+    // Verify POST booking -> /confirm -> /payments
+    const postBooking = calls.find((c) => c.method === 'POST' && c.path.endsWith('/bookings'));
+    const postConfirm = calls.find((c) => c.method === 'POST' && c.path.endsWith('/GOYNEW123/confirm'));
+    const postPayment = calls.find((c) => c.method === 'POST' && c.path.endsWith('/GOYNEW123/payments'));
+    assert.ok(postBooking);
+    assert.ok(postConfirm);
+    assert.ok(postPayment);
+    assert.equal(postBooking.body.source_name, 'facebook');
+    assert.equal(postBooking.body.booking_rooms[0].room_type_id, 'rt-vd');
+    assert.equal(postBooking.body.booking_rooms[0].rate_plan_id, 'rp-vd');
+    assert.ok(postBooking.body.notes.includes('[SODA_BOOKING:DL261222-FB]'));
+    assert.equal(postPayment.body.amount, 600000);
+
+    const row = sb.getTabObjects('BOOKINGS')[0];
+    assert.equal(row.status, 'CONFIRMED');
+    assert.equal(extractGohostIdFromNote(row.note), 'GOYNEW123');
+
+    // Simulate GoHost echoing booking.created webhook back -> MUST NOT create a second row
+    const echoRes = await processGohostWebhook(
+      {
+        id: 'evt_echo_1',
+        type: 'booking.created',
+        data: {
+          id: 'GOYNEW123',
+          status: 'confirmed',
+          source_name: 'facebook',
+          notes: '[SODA_BOOKING:DL261222-FB] Đặt qua Chatbot SODA HOUSE',
+          checkin_date: '2026-12-26',
+          checkout_date: '2026-12-28',
+          booking_rooms: [
+            {
+              id: 'br-new-1',
+              room_type: 'Phòng view đồi',
+              checkin_date: '2026-12-26',
+              checkout_date: '2026-12-28',
+            },
+          ],
+        },
+      },
+      { 'x-gohost-event': 'booking.created', 'x-gohost-event-id': 'evt_echo_1' }
+    );
+    assert.equal(echoRes.created, 0);
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 1);
+
+    // Telegram cancel propagates cancellation to GoHost
+    await processTelegramUpdate({
+      callback_query: {
+        id: 'cq_gh_cancel',
+        data: 'cancel:DL261222-FB',
+        from: { id: 1, first_name: 'An' },
+        message: { chat: { id: -5307366345 }, message_id: 55, text: 'Don FB' },
+      },
+    });
+    const postCancel = calls.find((c) => c.method === 'POST' && c.path.endsWith('/GOYNEW123/cancel'));
+    assert.ok(postCancel);
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'CANCELLED');
+  });
+
+  it('GH04: syncGohostBookingsWindow chunks 90-day range <= 29 days and links manual rows without duplicates', async () => {
+    const queriedRanges = [];
+    const { sb } = setupSandboxWithGohost({
+      bookings: [
+        {
+          booking_id: 'DL261230-01',
+          psid: '',
+          customer_name: 'Manual Guest',
+          phone: '',
+          room_id: 'DON-TC',
+          unit_no: '1',
+          check_in: '2026-12-30 14:00:00',
+          check_out: '2027-01-02 12:00:00',
+          guests: '2',
+          status: 'CONFIRMED',
+          note: '',
+        },
+      ],
+      handler: (req) => {
+        if (req.method === 'GET' && req.path.includes('/bookings?')) {
+          const qs = new URLSearchParams(req.path.split('?')[1]);
+          const s = qs.get('start_date');
+          const e = qs.get('end_date');
+          queriedRanges.push({ s, e });
+          const daysDiff = (Date.parse(e) - Date.parse(s)) / 86400000;
+          assert.ok(daysDiff <= 29, `Window exceeded 29 days: ${daysDiff}`);
+
+          if (queriedRanges.length === 1) {
+            return {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: 'GOYMANUAL1',
+                    status: 'new',
+                    source_name: 'zalo',
+                    booking_rooms: [
+                      {
+                        id: 'br-m1',
+                        room_type: 'Phòng tiêu chuẩn',
+                        checkin_date: '2026-12-30',
+                        checkout_date: '2027-01-02',
+                      },
+                      {
+                        id: 'br-m2',
+                        room_type: 'Phòng double nhỏ',
+                        checkin_date: '2026-12-30',
+                        checkout_date: '2027-01-02',
+                      },
+                    ],
+                  },
+                ],
+                pagination: { last_page: 1 },
+              },
+            };
+          }
+          return { status: 200, body: { data: [], pagination: { last_page: 1 } } };
+        }
+        return { status: 200, body: { success: true } };
+      },
+    });
+
+    const summary = await syncGohostBookingsWindow({
+      daysBack: 2,
+      daysForward: 90,
+      linkExistingManual: true,
+    });
+    assert.ok(summary.windowsQueried >= 4);
+    assert.equal(summary.linked, 1);
+    assert.equal(summary.created, 1);
+    assert.equal(summary.unmapped, 0);
+
+    const rows = sb.getTabObjects('BOOKINGS');
+    assert.equal(rows.length, 2);
+    const linkedRow = rows.find((r) => r.booking_id === 'DL261230-01');
+    const createdRow = rows.find((r) => r.room_id === 'DOI-3NG');
+    assert.equal(extractGohostIdFromNote(linkedRow.note), 'GOYMANUAL1');
+    assert.equal(createdRow.status, 'BLOCKED');
+
+    // Second run with same data is idempotent
+    const secondRun = await syncGohostBookingToSheet({
+      id: 'GOYMANUAL1',
+      status: 'new',
+      source_name: 'zalo',
+      booking_rooms: [
+        { id: 'br-m1', room_type: 'Phòng tiêu chuẩn', checkin_date: '2026-12-30', checkout_date: '2027-01-02' },
+        { id: 'br-m2', room_type: 'Phòng double nhỏ', checkin_date: '2026-12-30', checkout_date: '2027-01-02' },
+      ],
+    });
+    assert.equal(secondRun.created, 0);
+    assert.equal(secondRun.skipped, 2);
+  });
+
+  it('GH05: cancelled GoHost booking on the same dates does NOT cancel an unlinked active Sheet booking', async () => {
+    const { sb } = setupSandboxWithGohost({
+      bookings: [
+        {
+          booking_id: 'DL261224-17',
+          psid: '',
+          customer_name: 'Active Manual Guest',
+          phone: '0909888777',
+          room_id: 'DON-VD',
+          unit_no: '1',
+          check_in: '2026-12-24 14:00:00',
+          check_out: '2026-12-26 12:00:00',
+          guests: '2',
+          status: 'CONFIRMED',
+          note: '',
+        },
+      ],
+    });
+
+    const res = await syncGohostBookingToSheet(
+      {
+        id: 'GOYCANCEL_OTHER',
+        status: 'cancelled',
+        source_name: 'booking',
+        customer: { name: 'Other Cancelled Guest', phone: '0909888777' },
+        booking_rooms: [
+          {
+            id: 'br-cancelled-other',
+            room_type: 'Phòng view đồi',
+            checkin_date: '2026-12-24',
+            checkout_date: '2026-12-26',
+          },
+        ],
+      },
+      { eventType: 'booking.cancelled', linkExistingManual: true }
+    );
+
+    assert.equal(res.cancelled, 0);
+    assert.equal(res.skipped, 1);
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'CONFIRMED');
+  });
+});

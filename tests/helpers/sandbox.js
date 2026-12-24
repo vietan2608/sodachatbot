@@ -11,6 +11,11 @@ import {
   clearPendingDepositConfirmations,
   resetDepositConfirmDelayMs,
 } from '../../src/services/deposit-confirm.js';
+import {
+  setGohostDisabledForTests,
+  resetGohostTransport,
+  clearGohostState,
+} from '../../src/services/gohost.js';
 import { setMockNow, resetMockNow, advanceMockTime } from '../../src/utils/clock.js';
 
 export const TAB_HEADERS = Object.freeze({
@@ -418,6 +423,8 @@ export function createHomestaySandbox(options = {}) {
   setMockNow(now);
   clearConversationState();
   resetDepositConfirmDelayMs();
+  setGohostDisabledForTests(true);
+  clearGohostState();
 
   const tables = {
     ROOMS: objectsTo2DArray(TAB_HEADERS.ROOMS, rooms),
@@ -540,6 +547,8 @@ export function createHomestaySandbox(options = {}) {
     clearConversationState();
     clearPendingDepositConfirmations();
     resetDepositConfirmDelayMs();
+    resetGohostTransport();
+    setGohostDisabledForTests(false);
     resetMockNow();
   }
 

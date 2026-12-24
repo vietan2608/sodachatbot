@@ -422,6 +422,14 @@ export async function createBookingWithLock({
 }
 
 /**
+ * Append an external booking row (e.g. GoHost/OTA BLOCKED row) through the active sheetsAdapter.
+ */
+export async function appendExternalBookingRow(record) {
+  await appendTabRow(SHEET_TABS.BOOKINGS, record);
+  return record;
+}
+
+/**
  * Update a booking row by booking_id (e.g. CONFIRMED, CANCELLED).
  */
 export async function updateBookingStatus(bookingId, updates = {}) {

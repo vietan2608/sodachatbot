@@ -49,11 +49,34 @@ import {
   DEFAULT_TIER2_DM_MESSAGE,
   extractCommentEventsFromWebhook,
 } from './utils/tier2-classifier.js';
+import {
+  isGohostEnabled,
+  verifyGohostWebhookSignature,
+  syncGohostBookingToSheet,
+  pushConfirmedBookingToGohost,
+  cancelBookingOnGohost,
+} from './services/gohost.js';
 
 const MAX_SENT_PRIVATE_REPLY_CACHE = 5000;
 const sentPrivateReplyCommentIds = new Set();
 const MAX_PROCESSED_MIDS_CACHE = 5000;
 const processedMessageMids = new Set();
+const MAX_GOHOST_EVENT_CACHE = 5000;
+const processedGohostEventIds = new Set();
+const GOHOST_WEBHOOK_WAIT_MS = 4200;
+
+function markGohostEventProcessed(eventId) {
+  if (!eventId) return;
+  if (processedGohostEventIds.size >= MAX_GOHOST_EVENT_CACHE) {
+    const first = processedGohostEventIds.values().next().value;
+    if (first !== undefined) processedGohostEventIds.delete(first);
+  }
+  processedGohostEventIds.add(eventId);
+}
+
+function clearGohostEventCache() {
+  processedGohostEventIds.clear();
+}
 const META_WEBHOOK_WAIT_MS = 18500;
 const TELEGRAM_WEBHOOK_WAIT_MS = 15000;
 const SEPAY_WEBHOOK_WAIT_MS = 6500;
@@ -464,9 +487,20 @@ export async function processTelegramUpdate(body, { originBaseUrl = '' } = {}) {
           });
 
           const noticeLine = updated.psid ? '\n• Thông báo khách: Tự động gửi sau 1 phút' : '';
+          let gohostLine = '';
+          if (isGohostEnabled()) {
+            const ghRes = await pushConfirmedBookingToGohost(updated, {
+              paidAmount: parseVndAmount(updated.deposit_amount, 0),
+            }).catch((err) => ({ ok: false, error: err.message }));
+            if (ghRes?.gohostId) {
+              gohostLine = `\n• GoHost PMS: Đã đồng bộ (<code>${escapeHtmlSafe(ghRes.gohostId)}</code>)`;
+            } else if (ghRes?.ok === false) {
+              gohostLine = `\n• ⚠️ GoHost PMS lỗi: ${escapeHtmlSafe(ghRes.error || ghRes.reason || 'unknown')} (vui lòng nhập tay trên GoHost)`;
+            }
+          }
           await updateTelegramActionMessage(
             cq,
-            `✅ <b>ĐÃ XÁC NHẬN CỌC (CHỐT)</b>\n• Duyệt bởi: ${approver}\n• Thời gian: ${timeStr}${noticeLine}`
+            `✅ <b>ĐÃ XÁC NHẬN CỌC (CHỐT)</b>\n• Duyệt bởi: ${approver}\n• Thời gian: ${timeStr}${noticeLine}${gohostLine}`
           );
 
           if (updated.psid) {
@@ -516,9 +550,21 @@ export async function processTelegramUpdate(body, { originBaseUrl = '' } = {}) {
             notes: nextNote,
           });
 
+          let gohostCancelLine = '';
+          if (isGohostEnabled()) {
+            const ghCancel = await cancelBookingOnGohost(
+              existing,
+              `Hủy đơn ${cleanId} từ Telegram (${approver})`
+            ).catch((err) => ({ ok: false, error: err.message }));
+            if (ghCancel?.gohostId && ghCancel?.ok) {
+              gohostCancelLine = `\n• GoHost PMS: Đã hủy (<code>${escapeHtmlSafe(ghCancel.gohostId)}</code>)`;
+            } else if (ghCancel?.ok === false) {
+              gohostCancelLine = `\n• ⚠️ GoHost PMS lỗi hủy: ${escapeHtmlSafe(ghCancel.error || 'unknown')} (vui lòng hủy tay trên GoHost)`;
+            }
+          }
           await updateTelegramActionMessage(
             cq,
-            `❌ <b>ĐÃ HỦY / NHẢ PHÒNG</b>\n• Xử lý bởi: ${approver}\n• Thời gian: ${timeStr}`
+            `❌ <b>ĐÃ HỦY / NHẢ PHÒNG</b>\n• Xử lý bởi: ${approver}\n• Thời gian: ${timeStr}${gohostCancelLine}`
           );
 
           if (updated.psid) {
@@ -909,6 +955,22 @@ async function processSepayWebhook(payload, { originBaseUrl = '' } = {}) {
           note: 'Tự động khớp đủ cọc',
         });
 
+        const ghPushRes = isGohostEnabled()
+          ? await pushConfirmedBookingToGohost(
+              { ...booking, status: 'CONFIRMED', note: nextNote, notes: nextNote },
+              { paidAmount: transferAmount }
+            ).catch((err) => ({ ok: false, error: err.message }))
+          : null;
+
+        const gohostLines = [];
+        if (ghPushRes?.gohostId) {
+          gohostLines.push(`• GoHost PMS: Đã khóa phòng (<code>${escapeHtmlSafe(ghPushRes.gohostId)}</code>)`);
+        } else if (ghPushRes?.ok === false) {
+          gohostLines.push(
+            `• ⚠️ GoHost PMS lỗi đồng bộ: ${escapeHtmlSafe(ghPushRes.error || ghPushRes.reason || 'unknown')} — vui lòng nhập tay lên GoHost!`
+          );
+        }
+
         await sendTelegramMessage(
           managerChatId,
           [
@@ -919,6 +981,7 @@ async function processSepayWebhook(payload, { originBaseUrl = '' } = {}) {
             `• Số tiền nhận: <b>${transferAmount.toLocaleString('vi-VN')}đ</b> (Yêu cầu cọc: ${depositAmount.toLocaleString('vi-VN')}đ)`,
             `• Mã GD SePay: <code>${transactionId}</code>`,
             ...(booking.psid ? [`• Thông báo khách: Tự động gửi sau 1 phút`] : []),
+            ...gohostLines,
           ].join('\n'),
           { parseMode: 'HTML' }
         ).catch((err) => {
@@ -1171,11 +1234,103 @@ if (isDirectRun) {
   });
 }
 
+/**
+ * GoHost PMS Webhook Receiver (Direction 1: OTA/PMS -> Google Sheet BOOKINGS)
+ * Must reply 2xx within 5 seconds; verifies X-Gohost-Signature HMAC-SHA256.
+ */
+async function processGohostWebhook(body, headers = {}) {
+  const eventType = String(
+    headers['x-gohost-event'] || body?.event || body?.type || ''
+  ).trim().toLowerCase();
+  const eventId = String(
+    headers['x-gohost-event-id'] || body?.id || ''
+  ).trim();
+
+  if (eventType === 'webhook.ping') {
+    return { ok: true, pong: true };
+  }
+
+  if (eventId && processedGohostEventIds.has(eventId)) {
+    console.log(`[GoHost] Duplicate webhook event ignored: ${eventId}`);
+    return { ok: true, duplicate: true };
+  }
+  if (eventId) markGohostEventProcessed(eventId);
+
+  const supported = new Set([
+    'booking.created',
+    'booking.updated',
+    'booking.confirmed',
+    'booking.cancelled',
+    'booking.checked_in',
+    'booking.checked_out',
+  ]);
+  if (eventType && !supported.has(eventType)) {
+    return { ok: true, ignored: true, eventType };
+  }
+
+  const result = await syncGohostBookingToSheet(body, { eventType });
+  const managerChatId = getManagerChatId();
+  if (result?.ok && managerChatId && (result.created > 0 || result.cancelled > 0 || result.unmapped > 0)) {
+    const srcLabel = escapeHtmlSafe(result.sourceName || 'GoHost/OTA');
+    const summaryLines = [];
+    if (result.created > 0) {
+      summaryLines.push(
+        `🛎️ <b>ĐỒNG BỘ ĐƠN MỚI TỪ GOHOST (BLOCKED)</b>`,
+        `• Kênh: <b>${srcLabel}</b> | Mã: <code>GH-${escapeHtmlSafe(result.gohostId)}</code>`,
+        `• Số phòng đã khóa trên Sheet: <b>${result.created}</b>`
+      );
+    } else if (result.cancelled > 0) {
+      summaryLines.push(
+        `❌ <b>ĐÃ NHẢ PHÒNG TỪ GOHOST (CANCELLED)</b>`,
+        `• Kênh: <b>${srcLabel}</b> | Mã: <code>GH-${escapeHtmlSafe(result.gohostId)}</code>`,
+        `• Số phòng đã nhả trên Sheet: <b>${result.cancelled}</b>`
+      );
+    } else if (result.unmapped > 0) {
+      summaryLines.push(
+        `⚠️ <b>ĐƠN GOHOST CHƯA KHỚP HẠNG PHÒNG</b>`,
+        `• Mã: <code>${escapeHtmlSafe(result.gohostId)}</code> | Vui lòng kiểm tra tab ROOMS/BOOKINGS.`
+      );
+    }
+    if (summaryLines.length > 0 && process.env.TELEGRAM_BOT_TOKEN) {
+      await sendTelegramMessage(managerChatId, summaryLines.join('\n'), {
+        parseMode: 'HTML',
+      }).catch((err) => {
+        console.warn('[GoHost] Telegram notify failed:', err.message);
+      });
+    }
+  }
+  return result;
+}
+
+app.post('/gohost-webhook', async (req, res) => {
+  const sigCheck = verifyGohostWebhookSignature(req.rawBody, req.get('X-Gohost-Signature'));
+  if (!sigCheck.ok) {
+    console.warn(`[GoHost] Rejected POST /gohost-webhook: ${sigCheck.reason}`);
+    return res.status(401).json({ ok: false, error: sigCheck.reason || 'Unauthorized' });
+  }
+
+  const eventType = String(req.get('X-Gohost-Event') || req.body?.event || req.body?.type || '')
+    .trim()
+    .toLowerCase();
+  if (eventType === 'webhook.ping') {
+    return res.status(200).json({ ok: true, pong: true });
+  }
+
+  await awaitWithTimeout(
+    processGohostWebhook(req.body, req.headers),
+    GOHOST_WEBHOOK_WAIT_MS,
+    'GoHost'
+  );
+  return res.status(200).json({ ok: true });
+});
+
 export {
   app,
+  clearGohostEventCache,
   clearProcessedMessageMidsCache,
   clearSentPrivateReplyCache,
   handleCommentWebhookChanges,
+  processGohostWebhook,
   processMessengerWebhook,
   processSepayWebhook,
 };

@@ -5,11 +5,14 @@ import { parseVnDateTime } from '../utils/availability.js';
 import { nowMs } from '../utils/clock.js';
 import { pendingReceiptBookings } from '../services/ai.js';
 import { flushDueDepositConfirmations } from '../services/deposit-confirm.js';
+import { isGohostEnabled, syncGohostBookingsWindow } from '../services/gohost.js';
 
 const CLEANUP_INTERVAL_MS = 2 * 60 * 1000;
+const GOHOST_PULL_INTERVAL_MS = 10 * 60 * 1000;
 const MS_24_HOURS = 24 * 60 * 60 * 1000;
 
 let isCleanupRunning = false;
+let lastGohostPullMs = 0;
 
 function isAwaitingReceiptReview(booking) {
   const bookingId = String(booking.booking_id || '').trim();
@@ -46,6 +49,14 @@ export async function runHoldCleanupOnce() {
       console.warn('[Cleanup] Flush pending confirmations failed:', err.message);
     });
     const currentNowMs = nowMs();
+
+    // Safety pull from GoHost every 10 minutes in case any webhook delivery was missed
+    if (isGohostEnabled() && currentNowMs - lastGohostPullMs >= GOHOST_PULL_INTERVAL_MS) {
+      lastGohostPullMs = currentNowMs;
+      await syncGohostBookingsWindow({ daysBack: 1, daysForward: 60 }).catch((err) => {
+        console.warn('[Cleanup] GoHost safety pull failed:', err.message);
+      });
+    }
     const [bookings, customers] = await Promise.all([
       getBookings(),
       getCustomers().catch(() => []),
