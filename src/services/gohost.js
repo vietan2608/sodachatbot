@@ -176,7 +176,7 @@ async function gohostFetch(endpointPath, { method = 'GET', body = undefined } = 
   const fetchOptions = {
     method: method.toUpperCase(),
     headers,
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(8000),
   };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -262,11 +262,12 @@ export async function getGohostPropertyMeta({ forceRefresh = false } = {}) {
       return normalizeRoomKey(sr.room_name || '') === normTitle;
     });
 
-    if (sheetMatch) {
-      mapping.sheetRoomId = String(sheetMatch.room_id || '').trim();
-      mapping.sheetRoomName = String(sheetMatch.room_name || '').trim();
-      bySheetRoomId.set(mapping.sheetRoomId, mapping);
-    }
+      if (sheetMatch) {
+        mapping.sheetRoomId = String(sheetMatch.room_id || '').trim();
+        mapping.sheetRoomName = String(sheetMatch.room_name || '').trim();
+        mapping.sheetTotalUnits = Number(sheetMatch.total_units || 0);
+        bySheetRoomId.set(mapping.sheetRoomId, mapping);
+      }
     if (rtId) byRoomTypeId.set(rtId, mapping);
     if (normTitle) byNormalizedTitle.set(normTitle, mapping);
   }
@@ -441,6 +442,40 @@ function normalizeGohostBookingPayload(rawPayload) {
   };
 }
 
+export async function fetchGohostBookingById(gohostId) {
+  const cleanId = String(gohostId || '').trim();
+  if (!cleanId) return null;
+  const meta = await getGohostPropertyMeta();
+  const res = await gohostFetch(
+    `/properties/${meta.tenantId}/bookings/${encodeURIComponent(cleanId)}`
+  );
+  return res?.data || res || null;
+}
+
+/**
+ * Safely probe whether the configured GoHost API key has bookings:write permission
+ * by sending an empty JSON body (expects 422/400 validation error, never creates a booking).
+ */
+export async function probeGohostBookingsWritePermission() {
+  const meta = await getGohostPropertyMeta();
+  try {
+    await gohostFetch(`/properties/${meta.tenantId}/bookings`, {
+      method: 'POST',
+      body: {},
+    });
+    return { ok: true, status: 200, hasWriteScope: true };
+  } catch (err) {
+    const status = Number(err?.status || 0);
+    if (status === 401 || status === 403) {
+      return { ok: false, status, hasWriteScope: false, error: err.message };
+    }
+    if (status === 400 || status === 422) {
+      return { ok: true, status, hasWriteScope: true, message: err.message };
+    }
+    return { ok: false, status, hasWriteScope: false, error: err.message };
+  }
+}
+
 /**
  * Direction 1: Sync one GoHost booking into the Google Sheet BOOKINGS tab.
  * Includes 4-tier anti-loop / deduplication matching so Direction 2 bookings
@@ -450,16 +485,30 @@ export async function syncGohostBookingToSheet(
   rawPayload,
   { eventType = '', linkExistingManual = false, dryRun = false, meta: providedMeta = null, sheetRowsSnapshot = null } = {}
 ) {
-  const booking = normalizeGohostBookingPayload(rawPayload);
+  let booking = normalizeGohostBookingPayload(rawPayload);
   if (!booking) {
     return { ok: false, reason: 'invalid_payload', created: 0, updated: 0, linked: 0, cancelled: 0, skipped: 1, unmapped: 0, actions: [] };
   }
 
   return withRoomLock('GOHOST_SYNC', async () => {
     const meta = providedMeta || (await getGohostPropertyMeta());
-    const rows = sheetRowsSnapshot || (await getBookings());
     const isBookingCancelled =
       eventType === 'booking.cancelled' || CANCELLED_STATUSES.has(booking.status);
+
+    // Fallback fetch detail when webhook omits booking_rooms/rooms on an active event
+    if (!isBookingCancelled && booking.rooms.length === 0 && isGohostEnabled()) {
+      try {
+        const detail = await fetchGohostBookingById(booking.id);
+        const hydrated = normalizeGohostBookingPayload(detail);
+        if (hydrated && hydrated.rooms.length > 0) {
+          booking = hydrated;
+        }
+      } catch (err) {
+        console.warn(`[GoHost] Detail fallback fetch failed for ${booking.id}:`, err.message);
+      }
+    }
+
+    const rows = sheetRowsSnapshot || (await getBookings());
     const sodaBookingCode = extractSodaBookingIdFromText(booking.notes);
     const bookingPhoneTail = normalizePhoneDigits(booking.customerPhone).slice(-9);
     const baseGhId = `GH-${booking.id}`;
@@ -479,6 +528,8 @@ export async function syncGohostBookingToSheet(
       );
     });
 
+    const roomsList = booking.rooms.length > 0 ? booking.rooms : [];
+
     // Helper: pick an unclaimed matching row following the 4-tier hierarchy.
     // IMPORTANT: Tiers 3 & 4 (fuzzy phone/date/manual matching) MUST NOT run for cancelled
     // GoHost bookings, otherwise an old cancelled OTA reservation on the same dates would
@@ -495,22 +546,30 @@ export async function syncGohostBookingToSheet(
       }
 
       // Tier 1b: Existing row already carrying [GOHOST_ID:<id>] or GH-<id> booking_id
-      const byGhId = allGhRowsForBooking.find((r) => {
-        if (claimedRowIndexes.has(r._rowIndex)) return false;
-        const rRoom = String(r.room_id || '').trim();
-        return !sheetRoomId || rRoom === sheetRoomId;
-      });
-      if (byGhId) return { row: byGhId, tier: 'gohost_id' };
+      // Prefer same room_id; for single-room bookings also allow in-place room-type upgrade.
+      const unclaimedGhRows = allGhRowsForBooking.filter((r) => !claimedRowIndexes.has(r._rowIndex));
+      const byGhIdSameRoom = unclaimedGhRows.find(
+        (r) => !sheetRoomId || String(r.room_id || '').trim() === sheetRoomId
+      );
+      if (byGhIdSameRoom) return { row: byGhIdSameRoom, tier: 'gohost_id' };
+      if (roomsList.length === 1 && unclaimedGhRows.length === 1) {
+        return { row: unclaimedGhRows[0], tier: 'gohost_id' };
+      }
 
       // Tier 2: Anti-loop tag [SODA_BOOKING:DL...] pushed by Direction 2
       if (sodaBookingCode) {
-        const bySoda = rows.find(
+        const sodaCandidates = rows.filter(
           (r) =>
             !claimedRowIndexes.has(r._rowIndex) &&
-            String(r.booking_id || '').trim().toUpperCase() === sodaBookingCode &&
-            (!sheetRoomId || String(r.room_id || '').trim() === sheetRoomId)
+            String(r.booking_id || '').trim().toUpperCase() === sodaBookingCode
         );
-        if (bySoda) return { row: bySoda, tier: 'soda_tag' };
+        const bySodaSameRoom = sodaCandidates.find(
+          (r) => !sheetRoomId || String(r.room_id || '').trim() === sheetRoomId
+        );
+        if (bySodaSameRoom) return { row: bySodaSameRoom, tier: 'soda_tag' };
+        if (roomsList.length === 1 && sodaCandidates.length === 1) {
+          return { row: sodaCandidates[0], tier: 'soda_tag' };
+        }
       }
 
       if (isRoomCancelled) {
@@ -553,7 +612,6 @@ export async function syncGohostBookingToSheet(
       return null;
     };
 
-    const roomsList = booking.rooms.length > 0 ? booking.rooms : [];
     const nowStr = formatVnDateTime(nowMs());
 
     // Handle booking-level cancel when rooms array is empty
@@ -619,8 +677,21 @@ export async function syncGohostBookingToSheet(
           continue;
         }
 
-        const checkInStr = rm.checkinDate ? `${rm.checkinDate} ${rm.arrivalHour}` : row.check_in;
-        const checkOutStr = rm.checkoutDate ? `${rm.checkoutDate} ${rm.departureHour}` : row.check_out;
+        // Preserve early check-in / late check-out times on linked non-GH bookings when dates stay the same
+        const incomingInDate = rm.checkinDate;
+        const incomingOutDate = rm.checkoutDate;
+        const existingInDate = normalizeDateOnly(row.check_in);
+        const existingOutDate = normalizeDateOnly(row.check_out);
+        const checkInStr = incomingInDate
+          ? !isGhRow && existingInDate === incomingInDate && row.check_in
+            ? String(row.check_in).trim()
+            : `${incomingInDate} ${rm.arrivalHour}`
+          : row.check_in;
+        const checkOutStr = incomingOutDate
+          ? !isGhRow && existingOutDate === incomingOutDate && row.check_out
+            ? String(row.check_out).trim()
+            : `${incomingOutDate} ${rm.departureHour}`
+          : row.check_out;
         const targetRoomId = sheetRoomId || row.room_id;
         const nextStatus = isGhRow ? 'BLOCKED' : currentStatus || 'CONFIRMED';
         const nextNote = extractNoteAndTags(row.note || row.notes || '', {

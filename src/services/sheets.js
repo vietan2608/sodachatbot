@@ -429,25 +429,63 @@ export async function appendExternalBookingRow(record) {
   return record;
 }
 
+const PRESERVED_NOTE_TAG_PATTERNS = [
+  /\[GOHOST_ID:[^\]]+\]/gi,
+  /\[GOHOST_ROOM:[^\]]+\]/gi,
+  /\[CONFIRM_MSG_SENT\]/gi,
+];
+
+function preserveSystemNoteTags(existingNote, nextNote) {
+  let result = String(nextNote ?? '').trim();
+  const prev = String(existingNote ?? '');
+  for (const pattern of PRESERVED_NOTE_TAG_PATTERNS) {
+    const matches = prev.match(pattern) || [];
+    for (const tag of matches) {
+      if (!result.toLowerCase().includes(tag.toLowerCase())) {
+        result = result ? `${result} ${tag}` : tag;
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * Update a booking row by booking_id (e.g. CONFIRMED, CANCELLED).
+ * Serialized per booking_id and preserves critical system tags in note/notes
+ * against concurrent writers (deposit-confirm, receipt review, GoHost sync).
  */
 export async function updateBookingStatus(bookingId, updates = {}) {
-  const { headers, rows } = await readTab(SHEET_TABS.BOOKINGS);
-  const target = rows.find((r) => String(r.booking_id).trim() === String(bookingId).trim());
-  if (!target) {
-    throw new Error(`Booking not found: ${bookingId}`);
-  }
+  const cleanId = String(bookingId || '').trim();
+  return withRoomLock(`ROW_UPDATE_${cleanId}`, async () => {
+    const { headers, rows } = await readTab(SHEET_TABS.BOOKINGS);
+    const target = rows.find((r) => String(r.booking_id).trim() === cleanId);
+    if (!target) {
+      throw new Error(`Booking not found: ${bookingId}`);
+    }
 
-  const merged = {
-    ...target,
-    ...updates,
-    updated_at: formatVnDateTime(nowMs()),
-  };
-  delete merged._rowIndex;
+    const sanitizedUpdates = { ...updates };
+    const allowStrip = sanitizedUpdates._allowStripSystemTags === true;
+    delete sanitizedUpdates._allowStripSystemTags;
 
-  await updateTabRowByIndex(SHEET_TABS.BOOKINGS, target._rowIndex, headers, merged);
-  return merged;
+    if (!allowStrip && (sanitizedUpdates.note !== undefined || sanitizedUpdates.notes !== undefined)) {
+      const prevNote = String(target.note || target.notes || '').trim();
+      const incomingNote =
+        sanitizedUpdates.note !== undefined ? sanitizedUpdates.note : sanitizedUpdates.notes;
+      const mergedNote = preserveSystemNoteTags(prevNote, incomingNote);
+      if (sanitizedUpdates.note !== undefined) sanitizedUpdates.note = mergedNote;
+      if (sanitizedUpdates.notes !== undefined) sanitizedUpdates.notes = mergedNote;
+    }
+
+    const merged = {
+      ...target,
+      ...sanitizedUpdates,
+      updated_at: formatVnDateTime(nowMs()),
+    };
+    delete merged._rowIndex;
+
+    await updateTabRowByIndex(SHEET_TABS.BOOKINGS, target._rowIndex, headers, merged);
+    return merged;
+  });
 }
 
 /**

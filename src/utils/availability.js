@@ -403,27 +403,46 @@ function computeBusyUnitsForWindow({
   bufferMs,
 }) {
   const busySet = new Set();
-  let unassignedOverflow = 0;
+  const unassignedIntervals = [];
   const earliestFreeCandidates = [];
 
   for (const item of normalizedBookings) {
-    const overlaps = reqInMs < item.existingOutMs + bufferMs && reqOutMs > item.existingInMs;
+    const readyMs = item.existingOutMs + bufferMs;
+    const overlaps = reqInMs < readyMs && reqOutMs > item.existingInMs;
     if (!overlaps) continue;
 
     if (item.unitNo && allUnits.includes(item.unitNo) && !busySet.has(item.unitNo)) {
       busySet.add(item.unitNo);
     } else {
-      unassignedOverflow += 1;
+      unassignedIntervals.push({ start: item.existingInMs, end: readyMs });
     }
 
-    const readyMs = item.existingOutMs + bufferMs;
     if (readyMs > reqInMs) {
       earliestFreeCandidates.push(readyMs);
     }
   }
 
-  if (unassignedOverflow > 0) {
-    let remaining = unassignedOverflow;
+  // Interval Track Packing for unassigned/blank/duplicate unit_no bookings:
+  // Back-to-back non-overlapping OTA stays pack onto the same virtual unit
+  // instead of falsely consuming separate physical units.
+  if (unassignedIntervals.length > 0) {
+    unassignedIntervals.sort((a, b) => a.start - b.start || a.end - b.end);
+    const trackEnds = [];
+    for (const seg of unassignedIntervals) {
+      let placed = false;
+      for (let i = 0; i < trackEnds.length; i += 1) {
+        if (trackEnds[i] <= seg.start) {
+          trackEnds[i] = seg.end;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) {
+        trackEnds.push(seg.end);
+      }
+    }
+
+    let remaining = trackEnds.length;
     for (const unit of allUnits) {
       if (remaining <= 0) break;
       if (!busySet.has(unit)) {

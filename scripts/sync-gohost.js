@@ -7,6 +7,7 @@ import {
   listGohostWebhooks,
   registerGohostWebhook,
   pingGohostWebhook,
+  probeGohostBookingsWritePermission,
 } from '../src/services/gohost.js';
 
 const DEFAULT_WEBHOOK_URL =
@@ -16,6 +17,7 @@ function parseArgs(argv) {
   const args = {
     apply: false,
     linkManual: false,
+    doctor: false,
     daysBack: 2,
     daysForward: 90,
     registerWebhook: false,
@@ -30,6 +32,7 @@ function parseArgs(argv) {
     if (a === '--apply') args.apply = true;
     else if (a === '--dry-run') args.apply = false;
     else if (a === '--link-manual') args.linkManual = true;
+    else if (a === '--doctor') args.doctor = true;
     else if (a.startsWith('--days-back=')) args.daysBack = Number(a.split('=')[1]) || 2;
     else if (a.startsWith('--days-forward=')) args.daysForward = Number(a.split('=')[1]) || 90;
     else if (a === '--list-webhooks') args.listWebhooks = true;
@@ -67,6 +70,75 @@ function upsertEnvKey(envPath, key, value) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+
+  if (args.doctor) {
+    const envFlags = {
+      GOHOST_API_KEY: Boolean(String(process.env.GOHOST_API_KEY || '').trim()),
+      GOHOST_API_SECRET: Boolean(String(process.env.GOHOST_API_SECRET || '').trim()),
+      GOHOST_WEBHOOK_SECRET: Boolean(String(process.env.GOHOST_WEBHOOK_SECRET || '').trim()),
+    };
+    const meta = await getGohostPropertyMeta({ forceRefresh: true });
+    const mappings = [...meta.byRoomTypeId.values()].map((m) => ({
+      title: m.title,
+      sheetRoomId: m.sheetRoomId || 'UNMAPPED',
+      gohostQty: m.quantity,
+      sheetTotalUnits: m.sheetTotalUnits ?? 0,
+      qtyMatch: m.quantity === (m.sheetTotalUnits ?? 0),
+    }));
+    const list = await listGohostWebhooks();
+    const hooks = Array.isArray(list?.data) ? list.data : [];
+    const cloudRunHook = hooks.find((w) => String(w.url || '').trim() === DEFAULT_WEBHOOK_URL);
+    const writeProbe = await probeGohostBookingsWritePermission();
+    const drySync = await syncGohostBookingsWindow({
+      daysBack: args.daysBack,
+      daysForward: args.daysForward,
+      linkExistingManual: false,
+      dryRun: true,
+    });
+
+    const healthy =
+      envFlags.GOHOST_API_KEY &&
+      envFlags.GOHOST_API_SECRET &&
+      envFlags.GOHOST_WEBHOOK_SECRET &&
+      mappings.every((m) => m.sheetRoomId !== 'UNMAPPED' && m.qtyMatch) &&
+      Boolean(cloudRunHook) &&
+      writeProbe.hasWriteScope &&
+      drySync.unmapped === 0;
+
+    console.log(
+      JSON.stringify(
+        {
+          ok: healthy,
+          envFlags,
+          property: { tenantId: meta.tenantId, title: meta.propertyTitle },
+          roomMappings: mappings,
+          webhook: cloudRunHook
+            ? {
+                registered: true,
+                code: cloudRunHook.code || cloudRunHook.id,
+                url: cloudRunHook.url,
+                events: cloudRunHook.events,
+                is_active: cloudRunHook.is_active ?? cloudRunHook.active ?? true,
+              }
+            : { registered: false },
+          writeScopeProbe: writeProbe,
+          sheetDriftCheck: {
+            fetchedBookings: drySync.fetchedBookings,
+            created: drySync.created,
+            linked: drySync.linked,
+            updated: drySync.updated,
+            cancelled: drySync.cancelled,
+            skipped: drySync.skipped,
+            unmapped: drySync.unmapped,
+          },
+        },
+        null,
+        2
+      )
+    );
+    if (!healthy) process.exitCode = 1;
+    return;
+  }
 
   if (args.listWebhooks) {
     const list = await listGohostWebhooks();

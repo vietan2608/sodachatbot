@@ -955,6 +955,18 @@ async function processSepayWebhook(payload, { originBaseUrl = '' } = {}) {
           note: 'Tự động khớp đủ cọc',
         });
 
+        // Schedule customer's 1-minute confirmation notice BEFORE making external GoHost calls
+        // so a slow PMS response can never starve the confirmation timer.
+        if (booking.psid) {
+          scheduleDepositConfirmationNotice({
+            bookingId,
+            psid: booking.psid,
+            amount: transferAmount,
+            dueMs,
+            originBaseUrl,
+          });
+        }
+
         const ghPushRes = isGohostEnabled()
           ? await pushConfirmedBookingToGohost(
               { ...booking, status: 'CONFIRMED', note: nextNote, notes: nextNote },
@@ -987,16 +999,6 @@ async function processSepayWebhook(payload, { originBaseUrl = '' } = {}) {
         ).catch((err) => {
           console.warn('[SePay] Telegram notify failed:', err.message);
         });
-
-        if (booking.psid) {
-          scheduleDepositConfirmationNotice({
-            bookingId,
-            psid: booking.psid,
-            amount: transferAmount,
-            dueMs,
-            originBaseUrl,
-          });
-        }
       } else {
         // Chuyển thiếu tiền: giữ nguyên HOLD và cảnh báo quản lý kiểm tra
         const shortfall = depositAmount - transferAmount;
@@ -1224,16 +1226,6 @@ async function handleMessagingEvent(event, { channel = 'facebook' } = {}) {
   }
 }
 
-const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isDirectRun) {
-  startHoldCleanupJob();
-  app.listen(PORT, () => {
-    console.log(`Soda Homestay Chatbot server listening on port ${PORT}`);
-  });
-}
-
 /**
  * GoHost PMS Webhook Receiver (Direction 1: OTA/PMS -> Google Sheet BOOKINGS)
  * Must reply 2xx within 5 seconds; verifies X-Gohost-Signature HMAC-SHA256.
@@ -1323,6 +1315,16 @@ app.post('/gohost-webhook', async (req, res) => {
   );
   return res.status(200).json({ ok: true });
 });
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  startHoldCleanupJob();
+  app.listen(PORT, () => {
+    console.log(`Soda Homestay Chatbot server listening on port ${PORT}`);
+  });
+}
 
 export {
   app,

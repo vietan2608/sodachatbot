@@ -14,6 +14,7 @@
     "test:tone": "node scripts/test-human-tone.js",
     "test:human-loop": "node scripts/human-likeness-loop.js",
     "sync:gohost": "node scripts/sync-gohost.js",
+    "test:golive": "node scripts/pre-golive-loop.js",
     "upload-images": "node scripts/upload-room-images.js"
   },
   "dependencies": {
