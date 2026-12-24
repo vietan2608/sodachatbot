@@ -49,6 +49,11 @@ import {
   hasSentDepositConfirmation,
   bumpPendingDepositConfirmationAfterReceipt,
 } from './deposit-confirm.js';
+import {
+  isGohostEnabled,
+  pushHoldBookingToGohost,
+  extractGohostIdFromNote,
+} from './gohost.js';
 
 const DEFAULT_MESSAGE_DEBOUNCE_MS = 2500;
 const DEFAULT_MAX_DEBOUNCE_MS = 6000;
@@ -1114,7 +1119,7 @@ export async function toolSendRoomPhotos({ room_id }, psid) {
   };
 }
 
-export async function toolNotifyManagerTelegram({ booking_id }) {
+export async function toolNotifyManagerTelegram({ booking_id, gohost_error = '' }) {
   const [bookings, rooms] = await Promise.all([getBookings(), getRooms()]);
   const booking = bookings.find(
     (b) => String(b.booking_id).trim() === String(booking_id).trim()
@@ -1153,6 +1158,7 @@ export async function toolNotifyManagerTelegram({ booking_id }) {
   }
 
   const inboxUrl = process.env.FB_PAGE_INBOX_URL;
+  const gohostId = extractGohostIdFromNote(noteText);
   const lines = [
     `🏡 <b>ĐƠN ĐẶT PHÒNG MỚI (${escapeHtml(booking.status)})</b>`,
     `• Mã đơn: <code>${escapeHtml(booking.booking_id)}</code>`,
@@ -1167,6 +1173,12 @@ export async function toolNotifyManagerTelegram({ booking_id }) {
     `• Hết hạn giữ chỗ: ${escapeHtml(booking.hold_expires_at || '-')}`,
     `• PSID: <code>${escapeHtml(booking.psid)}</code>`,
   ];
+
+  if (gohostId) {
+    lines.push(`• GoHost PMS: Đã khóa giữ chỗ 30 phút (<code>${escapeHtml(gohostId)}</code>)`);
+  } else if (gohost_error) {
+    lines.push(`• ⚠️ GoHost PMS lỗi khóa giữ chỗ: ${escapeHtml(gohost_error)} (vui lòng khóa tay nếu cần)`);
+  }
 
   if (inboxUrl) {
     lines.push(`• <a href="${escapeHtml(inboxUrl)}">Mở hộp thoại Fanpage</a>`);
@@ -1291,8 +1303,23 @@ export async function toolCreateBookingAndQr({
     }
   }
 
+  // Cách A: Khóa phòng ngay trên GoHost PMS suốt 30 phút giữ chỗ (tránh OTA đặt trùng căn cuối)
+  let gohostHoldError = '';
+  if (isGohostEnabled()) {
+    const ghHold = await pushHoldBookingToGohost(booking).catch((err) => ({
+      ok: false,
+      error: err.message,
+    }));
+    if (ghHold?.ok === false) {
+      gohostHoldError = ghHold.error || ghHold.reason || 'unknown';
+    }
+  }
+
   // Tự động thông báo Telegram cho quản lý
-  await toolNotifyManagerTelegram({ booking_id: booking.booking_id }).catch((err) => {
+  await toolNotifyManagerTelegram({
+    booking_id: booking.booking_id,
+    gohost_error: gohostHoldError,
+  }).catch((err) => {
     console.error('[AI] notify_manager_telegram error:', err);
   });
 

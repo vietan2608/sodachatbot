@@ -21,6 +21,7 @@ const WEBHOOK_MAX_SKEW_SEC = 300;
 const CANCELLED_STATUSES = new Set(['cancelled', 'canceled', 'no_show']);
 const GOHOST_ID_RE = /\[GOHOST_ID:([^\]]+)\]/i;
 const GOHOST_ROOM_RE = /\[GOHOST_ROOM:([^\]]+)\]/i;
+const GOHOST_PAID_RE = /\[GOHOST_PAID\]/i;
 const SODA_BOOKING_RE = /\[SODA_BOOKING:(DL\d{6}-[A-Z0-9]{2})\]/i;
 
 let gohostTransport = null;
@@ -77,6 +78,10 @@ export function extractGohostIdFromNote(note = '') {
 export function extractGohostRoomIdFromNote(note = '') {
   const m = String(note || '').match(GOHOST_ROOM_RE);
   return m ? m[1].trim() : '';
+}
+
+export function hasGohostPaidTag(note = '') {
+  return GOHOST_PAID_RE.test(String(note || ''));
 }
 
 export function extractSodaBookingIdFromText(text = '') {
@@ -923,9 +928,119 @@ export async function syncGohostBookingsWindow({
 }
 
 /**
- * Direction 2: Push a confirmed Facebook/Instagram chatbot booking to GoHost PMS,
- * confirm it immediately (avoids GoHost 16-minute auto-cancel), record deposit payment,
- * and persist [GOHOST_ID:...] on the Sheet row to prevent webhook echo loops.
+ * Option A — Direction 2 (HOLD step): Immediately create and confirm a booking on GoHost PMS
+ * (without recording payment yet) when a Facebook/Instagram guest receives the deposit QR,
+ * locking OTA inventory across the full 30-minute hold window (avoids GoHost's 16-minute auto-cancel).
+ * If payment does not arrive within 30 minutes, hold cleanup cancels both Sheet and GoHost.
+ */
+export async function pushHoldBookingToGohost(booking) {
+  if (!isGohostEnabled()) {
+    return { ok: true, skipped: true, reason: 'gohost_disabled' };
+  }
+  const bookingId = String(booking?.booking_id || '').trim();
+  if (!bookingId || bookingId.startsWith('GH-')) {
+    return { ok: true, skipped: true, reason: 'external_booking' };
+  }
+
+  return withRoomLock(`GOHOST_PUSH_${bookingId}`, async () => {
+    const allRows = await getBookings().catch(() => []);
+    const liveRow =
+      allRows.find((r) => String(r.booking_id || '').trim() === bookingId) || booking;
+    const existingNote = String(liveRow.note || liveRow.notes || '').trim();
+    const existingGhId = extractGohostIdFromNote(existingNote);
+    if (existingGhId) {
+      return { ok: true, skipped: true, reason: 'already_pushed', gohostId: existingGhId };
+    }
+
+    const meta = await getGohostPropertyMeta();
+    const roomMapping = meta.bySheetRoomId.get(String(liveRow.room_id || '').trim());
+    if (!roomMapping || !roomMapping.roomTypeId || !roomMapping.defaultRatePlanId) {
+      return {
+        ok: false,
+        reason: 'room_mapping_missing',
+        error: `Không tìm thấy room_type_id/rate_plan_id trên GoHost cho phòng ${liveRow.room_id}`,
+      };
+    }
+
+    const checkinDate = normalizeDateOnly(liveRow.check_in);
+    const checkoutDate = normalizeDateOnly(liveRow.check_out);
+    if (!checkinDate || !checkoutDate) {
+      return { ok: false, reason: 'invalid_dates', error: 'Ngày check-in/check-out không hợp lệ' };
+    }
+
+    const customerName = String(
+      liveRow.customer_name || liveRow.guest_name || 'Khách Facebook'
+    ).trim();
+    const customerPhone = String(liveRow.phone || liveRow.guest_phone || '').trim();
+    const payload = {
+      checkin_date: checkinDate,
+      checkout_date: checkoutDate,
+      source_name: 'facebook',
+      notes: `[SODA_BOOKING:${bookingId}] [HOLD_CHO_COC_30P] Giữ chỗ chờ cọc 30 phút qua Chatbot SODA HOUSE`,
+      customer: {
+        name: customerName,
+        ...(customerPhone ? { phone: customerPhone } : {}),
+      },
+      booking_rooms: [
+        {
+          room_type_id: roomMapping.roomTypeId,
+          rate_plan_id: roomMapping.defaultRatePlanId,
+        },
+      ],
+    };
+
+    let createdRes;
+    try {
+      createdRes = await gohostFetch(`/properties/${meta.tenantId}/bookings`, {
+        method: 'POST',
+        body: payload,
+      });
+    } catch (err) {
+      console.error(`[GoHost] Create HOLD booking failed for ${bookingId}:`, err.message);
+      return { ok: false, reason: 'create_failed', error: err.message };
+    }
+
+    const createdData = createdRes?.data || createdRes;
+    const gohostId = String(createdData?.id || createdData?.code || '').trim();
+    const gohostRoomId = String(createdData?.booking_rooms?.[0]?.id || '').trim();
+    if (!gohostId) {
+      return { ok: false, reason: 'missing_gohost_id', error: 'GoHost không trả về mã đơn mới' };
+    }
+
+    // Persist anti-loop tags BEFORE calling /confirm so echo webhooks never duplicate or flip HOLD -> CONFIRMED
+    const taggedNote = extractNoteAndTags(existingNote, {
+      gohostId,
+      gohostRoomId,
+    });
+    await updateBookingStatus(bookingId, {
+      note: taggedNote,
+      notes: taggedNote,
+    }).catch((err) => {
+      console.warn(`[GoHost] Failed saving [GOHOST_ID:${gohostId}] on ${bookingId}:`, err.message);
+    });
+
+    // Confirm immediately so GoHost does not auto-cancel at minute 16
+    let confirmed = false;
+    try {
+      await gohostFetch(`/properties/${meta.tenantId}/bookings/${encodeURIComponent(gohostId)}/confirm`, {
+        method: 'POST',
+        body: {},
+      });
+      confirmed = true;
+    } catch (err) {
+      console.warn(`[GoHost] Confirm HOLD booking warning for ${gohostId}:`, err.message);
+    }
+
+    console.log(`[GoHost] Locked HOLD ${bookingId} -> ${gohostId} (confirmed=${confirmed}, 30m hold)`);
+    return { ok: true, gohostId, gohostRoomId, confirmed, holdLocked: true };
+  });
+}
+
+/**
+ * Direction 2 (CONFIRMED step):
+ * - If booking already has [GOHOST_ID:...] (from HOLD push), ONLY record deposit payment (/payments)
+ *   and tag [GOHOST_PAID] — never creates a duplicate GoHost booking.
+ * - Otherwise creates + confirms + records deposit payment as fallback.
  */
 export async function pushConfirmedBookingToGohost(booking, { paidAmount = 0 } = {}) {
   if (!isGohostEnabled()) {
@@ -937,14 +1052,60 @@ export async function pushConfirmedBookingToGohost(booking, { paidAmount = 0 } =
   }
 
   return withRoomLock(`GOHOST_PUSH_${bookingId}`, async () => {
-    // Re-read current Sheet row to avoid duplicate push when both SePay & Telegram fire
     const allRows = await getBookings().catch(() => []);
     const liveRow =
       allRows.find((r) => String(r.booking_id || '').trim() === bookingId) || booking;
     const existingNote = String(liveRow.note || liveRow.notes || '').trim();
     const existingGhId = extractGohostIdFromNote(existingNote);
+    const cleanPaid = parseVndAmount(paidAmount || liveRow.deposit_amount || 0, 0);
+
+    // Already locked during HOLD step -> just record deposit payment once
     if (existingGhId) {
-      return { ok: true, skipped: true, reason: 'already_pushed', gohostId: existingGhId };
+      if (hasGohostPaidTag(existingNote)) {
+        return { ok: true, skipped: true, reason: 'already_paid', gohostId: existingGhId };
+      }
+
+      const meta = await getGohostPropertyMeta();
+      let paymentRecorded = false;
+      if (cleanPaid > 0) {
+        try {
+          await gohostFetch(
+            `/properties/${meta.tenantId}/bookings/${encodeURIComponent(existingGhId)}/payments`,
+            {
+              method: 'POST',
+              body: {
+                amount: cleanPaid,
+                method: 'atm_transfer',
+                notes: `Cọc đơn ${bookingId} qua Chatbot SODA HOUSE`,
+              },
+            }
+          );
+          paymentRecorded = true;
+        } catch (err) {
+          console.warn(`[GoHost] Record payment warning for ${existingGhId}:`, err.message);
+        }
+      }
+
+      if (paymentRecorded) {
+        const paidNote = appendNoteTag(existingNote, '[GOHOST_PAID]');
+        await updateBookingStatus(bookingId, {
+          note: paidNote,
+          notes: paidNote,
+        }).catch((err) => {
+          console.warn(`[GoHost] Failed saving [GOHOST_PAID] on ${bookingId}:`, err.message);
+        });
+      }
+
+      console.log(
+        `[GoHost] Upgraded HOLD ${bookingId} -> ${existingGhId} (paymentRecorded=${paymentRecorded})`
+      );
+      return {
+        ok: true,
+        gohostId: existingGhId,
+        confirmed: true,
+        paymentRecorded,
+        upgradedFromHold: true,
+      };
     }
 
     const meta = await getGohostPropertyMeta();
@@ -1027,7 +1188,6 @@ export async function pushConfirmedBookingToGohost(booking, { paidAmount = 0 } =
     }
 
     // Record deposit payment best-effort
-    const cleanPaid = parseVndAmount(paidAmount || liveRow.deposit_amount || 0, 0);
     let paymentRecorded = false;
     if (cleanPaid > 0) {
       try {
@@ -1040,6 +1200,11 @@ export async function pushConfirmedBookingToGohost(booking, { paidAmount = 0 } =
           },
         });
         paymentRecorded = true;
+        const paidNote = appendNoteTag(taggedNote, '[GOHOST_PAID]');
+        await updateBookingStatus(bookingId, {
+          note: paidNote,
+          notes: paidNote,
+        }).catch(() => {});
       } catch (err) {
         console.warn(`[GoHost] Record payment warning for ${gohostId}:`, err.message);
       }

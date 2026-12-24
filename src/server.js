@@ -33,7 +33,7 @@ import {
 } from './services/ai.js';
 import { getVnDateParts, parseVnDateTime, parseVndAmount } from './utils/availability.js';
 import { nowMs, nowDate } from './utils/clock.js';
-import { startHoldCleanupJob } from './jobs/cleanup.js';
+import { startHoldCleanupJob, runHoldCleanupOnce } from './jobs/cleanup.js';
 import {
   formatPendingConfirmTag,
   stripPendingConfirmTag,
@@ -246,16 +246,46 @@ function verifyMetaSignature(req) {
   return crypto.timingSafeEqual(sigBuf, expBuf);
 }
 
+const HEALTH_CLEANUP_THROTTLE_MS = 2 * 60 * 1000;
+let lastThrottledCleanupMs = 0;
+
+function triggerThrottledHoldCleanup() {
+  const wallNow = Date.now();
+  if (wallNow - lastThrottledCleanupMs < HEALTH_CLEANUP_THROTTLE_MS) return;
+  lastThrottledCleanupMs = wallNow;
+  runHoldCleanupOnce().catch((err) => {
+    console.warn('[Cleanup] Throttled cleanup error:', err.message);
+  });
+}
+
+function verifyInternalCleanupAuth(req) {
+  if (verifyInternalFlushHeader(req)) return true;
+  return verifyOutreachSecret(req);
+}
+
 /**
  * Health check endpoint
  */
 app.get('/health', (_req, res) => {
+  triggerThrottledHoldCleanup();
   res.status(200).json({
     status: 'ok',
     service: 'soda-homestay-chatbot',
     uptime: Math.round(process.uptime()),
     timestamp: new Date().toISOString(),
   });
+});
+
+/**
+ * Internal endpoint for Cloud Scheduler (optional) to trigger expired HOLD cleanup
+ * and cancel corresponding GoHost holds even during idle midnight hours.
+ */
+app.post('/internal/run-cleanup', async (req, res) => {
+  if (!verifyInternalCleanupAuth(req)) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized' });
+  }
+  const result = await runHoldCleanupOnce();
+  return res.status(200).json({ ok: true, ...result });
 });
 
 /**
@@ -291,6 +321,7 @@ app.post('/webhook', async (req, res) => {
   }
 
   console.log(`[Webhook] Received ${body.object} event, entries:`, body.entry?.length || 0);
+  triggerThrottledHoldCleanup();
 
   await awaitWithTimeout(processMessengerWebhook(body), META_WEBHOOK_WAIT_MS, 'Webhook');
   return res.status(200).send('EVENT_RECEIVED');
@@ -493,7 +524,9 @@ export async function processTelegramUpdate(body, { originBaseUrl = '' } = {}) {
               paidAmount: parseVndAmount(updated.deposit_amount, 0),
             }).catch((err) => ({ ok: false, error: err.message }));
             if (ghRes?.gohostId) {
-              gohostLine = `\n• GoHost PMS: Đã đồng bộ (<code>${escapeHtmlSafe(ghRes.gohostId)}</code>)`;
+              gohostLine = ghRes.upgradedFromHold
+                ? `\n• GoHost PMS: Đã ghi nhận cọc (<code>${escapeHtmlSafe(ghRes.gohostId)}</code>)`
+                : `\n• GoHost PMS: Đã đồng bộ (<code>${escapeHtmlSafe(ghRes.gohostId)}</code>)`;
             } else if (ghRes?.ok === false) {
               gohostLine = `\n• ⚠️ GoHost PMS lỗi: ${escapeHtmlSafe(ghRes.error || ghRes.reason || 'unknown')} (vui lòng nhập tay trên GoHost)`;
             }
@@ -976,7 +1009,11 @@ async function processSepayWebhook(payload, { originBaseUrl = '' } = {}) {
 
         const gohostLines = [];
         if (ghPushRes?.gohostId) {
-          gohostLines.push(`• GoHost PMS: Đã khóa phòng (<code>${escapeHtmlSafe(ghPushRes.gohostId)}</code>)`);
+          gohostLines.push(
+            ghPushRes.upgradedFromHold
+              ? `• GoHost PMS: Đã ghi nhận cọc (<code>${escapeHtmlSafe(ghPushRes.gohostId)}</code>)`
+              : `• GoHost PMS: Đã khóa phòng (<code>${escapeHtmlSafe(ghPushRes.gohostId)}</code>)`
+          );
         } else if (ghPushRes?.ok === false) {
           gohostLines.push(
             `• ⚠️ GoHost PMS lỗi đồng bộ: ${escapeHtmlSafe(ghPushRes.error || ghPushRes.reason || 'unknown')} — vui lòng nhập tay lên GoHost!`
@@ -1308,6 +1345,7 @@ app.post('/gohost-webhook', async (req, res) => {
     return res.status(200).json({ ok: true, pong: true });
   }
 
+  triggerThrottledHoldCleanup();
   await awaitWithTimeout(
     processGohostWebhook(req.body, req.headers),
     GOHOST_WEBHOOK_WAIT_MS,

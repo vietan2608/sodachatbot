@@ -21,6 +21,7 @@ import {
 } from '../src/services/ai.js';
 import { setTypingSimulationEnabled } from '../src/services/messenger.js';
 import { flushDueDepositConfirmations } from '../src/services/deposit-confirm.js';
+import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
 import {
   app,
   processGohostWebhook,
@@ -287,7 +288,16 @@ const stages = [
     id: 'GL03',
     name: 'Concurrency race căn cuối cùng DOI-4NG (4 yêu cầu đồng thời)',
     async run() {
-      const ctx = withMockEnv();
+      let seq = 0;
+      const ctx = withMockEnv({
+        gohostHandler: (req) => {
+          if (req.method === 'POST' && req.path.endsWith('/bookings')) {
+            seq += 1;
+            return { status: 201, body: { data: { id: `GOYRACE${seq}`, booking_rooms: [{ id: `br_r${seq}` }] } } };
+          }
+          return { status: 200, body: { success: true } };
+        },
+      });
       try {
         const results = await Promise.all([
           toolCreateBookingAndQr({
@@ -849,10 +859,87 @@ const stages = [
       }
     },
   },
+  {
+    id: 'GL13',
+    name: 'Cách A: Khóa HOLD 30p lên GoHost ngay khi gửi QR, thanh toán gọi /payments, quá 30p tự hủy GoHost',
+    async run() {
+      let seq = 0;
+      const ctx = withMockEnv({
+        gohostHandler: (req) => {
+          if (req.method === 'POST' && req.path.endsWith('/bookings')) {
+            seq += 1;
+            return { status: 201, body: { data: { id: `GOYOPTA${seq}`, booking_rooms: [{ id: `br_oa_${seq}` }] } } };
+          }
+          return { status: 200, body: { success: true } };
+        },
+      });
+      try {
+        const h1 = await toolCreateBookingAndQr({
+          psid: 'psid_gl13_a',
+          customer_name: 'Khach Coc',
+          phone: '0912000111',
+          room_id: 'DON-VD',
+          check_in: '2026-12-26 14:00',
+          check_out: '2026-12-27 12:00',
+          guests: 2,
+        });
+        assert.equal(h1.success, true);
+        assert.ok(ctx.calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYOPTA1/confirm')));
+        assert.ok(!ctx.calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYOPTA1/payments')));
+
+        // Echo keeps HOLD
+        await processGohostWebhook(
+          {
+            id: 'evt_gl13_echo',
+            type: 'booking.confirmed',
+            data: {
+              id: 'GOYOPTA1',
+              status: 'confirmed',
+              notes: `[SODA_BOOKING:${h1.booking_id}]`,
+              booking_rooms: [{ id: 'br_oa_1', room_type: 'Phòng view đồi', checkin_date: '2026-12-26', checkout_date: '2026-12-27' }],
+            },
+          },
+          { 'x-gohost-event': 'booking.confirmed', 'x-gohost-event-id': 'evt_gl13_echo' }
+        );
+        assert.equal(ctx.sb.getTabObjects('BOOKINGS')[0].status, 'HOLD');
+
+        // Deposit -> only /payments (still 1 POST /bookings for h1)
+        await processSepayWebhook({
+          id: 77913,
+          gateway: 'MBBank',
+          transferType: 'in',
+          transferAmount: h1.deposit_amount,
+          transferContent: 'Khach Coc 0912000111',
+        });
+        assert.ok(ctx.calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYOPTA1/payments')));
+        assert.equal(ctx.calls.filter((c) => c.method === 'POST' && c.path.endsWith('/bookings')).length, 1);
+
+        // Unpaid HOLD #2 expires after 31m -> cancels both Sheet & GoHost
+        const h2 = await toolCreateBookingAndQr({
+          psid: 'psid_gl13_b',
+          customer_name: 'Khach Huy',
+          phone: '0912000222',
+          room_id: 'DON-TC',
+          check_in: '2026-12-27 14:00',
+          check_out: '2026-12-28 12:00',
+          guests: 2,
+        });
+        assert.equal(h2.success, true);
+        ctx.sb.advanceTime(31 * 60 * 1000);
+        await runHoldCleanupOnce();
+        assert.equal(ctx.sb.getTabObjects('BOOKINGS').find((r) => r.booking_id === h2.booking_id).status, 'CANCELLED');
+        assert.ok(ctx.calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYOPTA2/cancel')));
+
+        return 'HOLD khóa GoHost -> Echo giữ HOLD -> Cọc gọi /payments -> Quá 30p tự hủy GoHost';
+      } finally {
+        ctx.cleanup();
+      }
+    },
+  },
 ];
 
 async function main() {
-  console.log('=== PRE-GO-LIVE VERIFICATION LOOP (12 CHẶNG — 100% MOCK SANDBOX) ===\n');
+  console.log(`=== PRE-GO-LIVE VERIFICATION LOOP (${stages.length} CHẶNG — 100% MOCK SANDBOX) ===\n`);
   let passed = 0;
   let failed = 0;
   const results = [];

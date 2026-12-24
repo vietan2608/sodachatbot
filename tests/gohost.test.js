@@ -11,7 +11,8 @@ import {
   syncGohostBookingsWindow,
   extractGohostIdFromNote,
 } from '../src/services/gohost.js';
-import { toolCheckAvailability } from '../src/services/ai.js';
+import { toolCheckAvailability, toolCreateBookingAndQr } from '../src/services/ai.js';
+import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
 import {
   processGohostWebhook,
   processSepayWebhook,
@@ -483,5 +484,115 @@ describe('GoHost PMS two-way integration', () => {
     assert.equal(res.cancelled, 0);
     assert.equal(res.skipped, 1);
     assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'CONFIRMED');
+  });
+
+  it('GH06: Option A locks HOLD 30m on GoHost, upgrades via /payments on deposit, and auto-cancels expired HOLD (except pending receipt)', async () => {
+    let seq = 0;
+    const { sb, calls } = setupSandboxWithGohost({
+      handler: (req) => {
+        if (req.method === 'POST' && req.path === '/properties/tenant-soda-1/bookings') {
+          seq += 1;
+          return {
+            status: 201,
+            body: {
+              data: {
+                id: `GOYHOLD${seq}`,
+                status: 'new',
+                booking_rooms: [{ id: `br-hold-${seq}` }],
+              },
+            },
+          };
+        }
+        return { status: 200, body: { success: true } };
+      },
+    });
+
+    // 1) HOLD #1 -> GoHost POST /bookings + POST /confirm (NO /payments yet)
+    const h1 = await toolCreateBookingAndQr({
+      psid: 'psid_optA_1',
+      customer_name: 'Khach Hold Mot',
+      phone: '0901112201',
+      room_id: 'DON-VD',
+      check_in: '2026-12-26 14:00',
+      check_out: '2026-12-27 12:00',
+      guests: 2,
+    });
+    assert.equal(h1.success, true);
+    assert.equal(calls.filter((c) => c.method === 'POST' && c.path.endsWith('/bookings')).length, 1);
+    assert.equal(calls.filter((c) => c.method === 'POST' && c.path.endsWith('/GOYHOLD1/confirm')).length, 1);
+    assert.equal(calls.filter((c) => c.method === 'POST' && c.path.endsWith('/GOYHOLD1/payments')).length, 0);
+    assert.equal(extractGohostIdFromNote(sb.getTabObjects('BOOKINGS')[0].note), 'GOYHOLD1');
+    assert.ok(
+      sb.telegramLog.some((m) => String(m.payload?.text || '').includes('Đã khóa giữ chỗ 30 phút'))
+    );
+
+    // GoHost echoes booking.created & booking.confirmed -> MUST stay HOLD on Sheet, 0 duplicates
+    for (const ev of ['booking.created', 'booking.confirmed']) {
+      await processGohostWebhook(
+        {
+          id: `evt_hold_echo_${ev}`,
+          type: ev,
+          data: {
+            id: 'GOYHOLD1',
+            status: 'confirmed',
+            source_name: 'facebook',
+            notes: `[SODA_BOOKING:${h1.booking_id}] [HOLD_CHO_COC_30P]`,
+            booking_rooms: [{ id: 'br-hold-1', room_type: 'Phòng view đồi', checkin_date: '2026-12-26', checkout_date: '2026-12-27' }],
+          },
+        },
+        { 'x-gohost-event': ev, 'x-gohost-event-id': `evt_hold_echo_${ev}` }
+      );
+    }
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 1);
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].status, 'HOLD');
+
+    // SePay matches deposit -> ONLY calls /payments (no 2nd POST /bookings), tags [GOHOST_PAID]
+    await processSepayWebhook({
+      id: 99101,
+      gateway: 'MBBank',
+      transferType: 'in',
+      transferAmount: h1.deposit_amount,
+      transferContent: 'Khach Hold Mot 0901112201',
+    });
+    assert.equal(calls.filter((c) => c.method === 'POST' && c.path.endsWith('/bookings')).length, 1);
+    assert.equal(calls.filter((c) => c.method === 'POST' && c.path.endsWith('/GOYHOLD1/payments')).length, 1);
+    const paidRow = sb.getTabObjects('BOOKINGS').find((r) => r.booking_id === h1.booking_id);
+    assert.equal(paidRow.status, 'CONFIRMED');
+    assert.ok(String(paidRow.note).includes('[GOHOST_PAID]'));
+
+    // 2) HOLD #2 expires after +31m -> auto-cancels both Sheet AND GoHost
+    const h2 = await toolCreateBookingAndQr({
+      psid: 'psid_optA_2',
+      customer_name: 'Khach Hold Hai',
+      phone: '0901112202',
+      room_id: 'DON-TC',
+      check_in: '2026-12-27 14:00',
+      check_out: '2026-12-28 12:00',
+      guests: 2,
+    });
+    assert.equal(h2.success, true);
+
+    // 3) HOLD #3 has [CHO_DUYET_BIEN_LAI] -> preserved past 30m (NOT cancelled on Sheet or GoHost)
+    const h3 = await toolCreateBookingAndQr({
+      psid: 'psid_optA_3',
+      customer_name: 'Khach Hold Ba',
+      phone: '0901112203',
+      room_id: 'DOI-3NG',
+      check_in: '2026-12-27 14:00',
+      check_out: '2026-12-28 12:00',
+      guests: 3,
+      note: '[CHO_DUYET_BIEN_LAI]',
+    });
+    assert.equal(h3.success, true);
+
+    sb.advanceTime(31 * 60 * 1000);
+    await runHoldCleanupOnce();
+
+    const row2 = sb.getTabObjects('BOOKINGS').find((r) => r.booking_id === h2.booking_id);
+    const row3 = sb.getTabObjects('BOOKINGS').find((r) => r.booking_id === h3.booking_id);
+    assert.equal(row2.status, 'CANCELLED');
+    assert.ok(calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYHOLD2/cancel')));
+    assert.equal(row3.status, 'HOLD');
+    assert.ok(!calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYHOLD3/cancel')));
   });
 });

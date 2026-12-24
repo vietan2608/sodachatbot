@@ -432,6 +432,7 @@ export async function appendExternalBookingRow(record) {
 const PRESERVED_NOTE_TAG_PATTERNS = [
   /\[GOHOST_ID:[^\]]+\]/gi,
   /\[GOHOST_ROOM:[^\]]+\]/gi,
+  /\[GOHOST_PAID\]/gi,
   /\[CONFIRM_MSG_SENT\]/gi,
 ];
 

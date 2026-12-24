@@ -5,7 +5,11 @@ import { parseVnDateTime } from '../utils/availability.js';
 import { nowMs } from '../utils/clock.js';
 import { pendingReceiptBookings } from '../services/ai.js';
 import { flushDueDepositConfirmations } from '../services/deposit-confirm.js';
-import { isGohostEnabled, syncGohostBookingsWindow } from '../services/gohost.js';
+import {
+  isGohostEnabled,
+  syncGohostBookingsWindow,
+  cancelBookingOnGohost,
+} from '../services/gohost.js';
 
 const CLEANUP_INTERVAL_MS = 2 * 60 * 1000;
 const GOHOST_PULL_INTERVAL_MS = 10 * 60 * 1000;
@@ -103,9 +107,22 @@ export async function runHoldCleanupOnce() {
 
       cleanedCount += 1;
 
+      let gohostNote = '';
+      if (isGohostEnabled()) {
+        const ghCancel = await cancelBookingOnGohost(
+          booking,
+          `Tự động nhả phòng quá hạn 30 phút (${booking.booking_id})`
+        ).catch((err) => ({ ok: false, error: err.message }));
+        if (ghCancel?.gohostId && ghCancel?.ok) {
+          gohostNote = ` | GoHost: đã hủy <code>${ghCancel.gohostId}</code>`;
+        } else if (ghCancel?.ok === false) {
+          gohostNote = ` | ⚠️ GoHost lỗi hủy: ${ghCancel.error || 'unknown'} (vui lòng hủy tay)`;
+        }
+      }
+
       await sendTelegramMessage(
         managerChatId,
-        `⏱️ Tự động nhả phòng đơn quá hạn giữ chỗ <code>${booking.booking_id}</code> (Phòng ${booking.room_id} - Căn ${booking.unit_no}, khách ${booking.customer_name || booking.guest_name || 'N/A'}).`,
+        `⏱️ Tự động nhả phòng đơn quá hạn giữ chỗ <code>${booking.booking_id}</code> (Phòng ${booking.room_id} - Căn ${booking.unit_no}, khách ${booking.customer_name || booking.guest_name || 'N/A'})${gohostNote}.`,
         { parseMode: 'HTML' }
       ).catch((err) => {
         console.warn('[Cleanup] Telegram notify failed:', err.message);
