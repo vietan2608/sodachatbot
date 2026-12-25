@@ -571,6 +571,8 @@ export const GALLERY_MEDIA_IDS = new Set([
   'KHU-CHUNG',
   'SAN-VUON',
   'KHU-BBQ',
+  'PARKING',
+  'THUE-XE-MAY',
 ]);
 
 /**

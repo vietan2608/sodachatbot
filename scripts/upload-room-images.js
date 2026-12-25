@@ -114,11 +114,24 @@ async function saveUploadCache(cachePath, cache) {
 
 function getDefaultGalleryName(roomId) {
   const upper = String(roomId || '').trim().toUpperCase();
+  if (upper === 'PARKING') return 'Chỗ đậu xe ô tô SODA HOUSE';
+  if (upper === 'THUE-XE-MAY') return 'Dịch vụ thuê xe máy SODA HOUSE';
   if (upper === 'SAN-THUONG') return 'Sân thượng SODA HOUSE';
   if (upper === 'SAN-VUON') return 'Sân vườn SODA HOUSE';
   if (upper === 'KHU-BBQ') return 'Khu BBQ SODA HOUSE';
   if (upper === 'KHU-CHUNG') return 'Khu vực chung SODA HOUSE';
   return 'Cảnh quan & Sân thượng';
+}
+
+function getDefaultGalleryDescription(roomId) {
+  const upper = String(roomId || '').trim().toUpperCase();
+  if (upper === 'PARKING') {
+    return 'Hình ảnh chỗ đậu xe ô tô & hẻm vào SODA HOUSE (không tính là phòng đặt)';
+  }
+  if (upper === 'THUE-XE-MAY') {
+    return 'Hình ảnh xe máy cho thuê (xe số, xe tay ga) tại SODA HOUSE (không tính là phòng đặt)';
+  }
+  return 'Hình ảnh cảnh quan & sân thượng SODA HOUSE (không tính là phòng đặt)';
 }
 
 async function syncUploadedMediaToSheet(summary) {
@@ -153,7 +166,7 @@ async function syncUploadedMediaToSheet(summary) {
         deposit_pct: '0',
         cleaning_buffer_hrs: '0',
         image_attachment_ids: ids.image.join(','),
-        description: 'Hình ảnh cảnh quan & sân thượng SODA HOUSE (không tính là phòng đặt)',
+        description: getDefaultGalleryDescription(roomId),
         video_attachment_ids: ids.video.join(','),
       };
       await appendTabRow(SHEET_TABS.ROOMS, newRow);
@@ -194,7 +207,7 @@ async function main() {
   const roomDirs = entries
     .filter((d) => d.isDirectory())
     .map((d) => d.name)
-    .filter((name) => !roomFilter || name === roomFilter);
+    .filter((name) => !roomFilter || name.toUpperCase() === roomFilter.toUpperCase());
 
   if (roomDirs.length === 0) {
     console.log(

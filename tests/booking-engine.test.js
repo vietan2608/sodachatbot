@@ -2397,4 +2397,152 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(hist.length, 1);
     assert.equal(hist[0].parts[0].text, 'Cảm ơn nhé');
   });
+
+  it('TC46: PARKING and THUE-XE-MAY galleries are excluded from bookings/ALL photos, send dedicated captions, and never fall back to CANH-QUAN', async () => {
+    const sb = useSandbox({
+      rooms: [
+        {
+          room_id: 'DON-TC',
+          room_name: 'Phòng Tiêu Chuẩn',
+          max_guests: '2',
+          total_units: '2',
+          price_weekday: '450.000 ₫',
+          price_weekend: '450.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          image_attachment_ids: '101',
+        },
+        {
+          room_id: 'CANH-QUAN',
+          room_name: 'Cảnh quan & Sân thượng',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '999',
+        },
+        {
+          room_id: 'PARKING',
+          room_name: 'Chỗ đậu xe ô tô SODA HOUSE',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '701,702',
+          video_attachment_ids: '709',
+        },
+        {
+          room_id: 'THUE-XE-MAY',
+          room_name: 'Dịch vụ thuê xe máy SODA HOUSE',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '801,802',
+        },
+      ],
+    });
+
+    // 1. Excluded from availability & capacity
+    const avail = await toolCheckAvailability({
+      check_in: '2026-12-24 14:00',
+      check_out: '2026-12-25 12:00',
+      guests: 2,
+    });
+    assert.equal(avail.available_count, 1);
+    assert.equal(avail.total_available_capacity, 4);
+    assert.ok(!avail.available_rooms.some((r) => r.room_id === 'PARKING' || r.room_id === 'THUE-XE-MAY'));
+
+    // 2. Excluded from room_id: "ALL"
+    const allRes = await toolSendRoomPhotos({ room_id: 'ALL' }, 'psid_all_excl');
+    assert.equal(allRes.rooms_sent.length, 1);
+    assert.equal(allRes.rooms_sent[0].room_id, 'DON-TC');
+
+    // 3. Rejected from booking
+    for (const gid of ['PARKING', 'THUE-XE-MAY']) {
+      const bookRes = await toolCreateBookingAndQr({
+        psid: 'psid_gallery_rej',
+        customer_name: 'Nguyen Van A',
+        phone: '0901234567',
+        room_id: gid,
+        check_in: '2026-12-24 14:00',
+        check_out: '2026-12-25 12:00',
+        guests: 2,
+      });
+      assert.equal(bookRes.success, false);
+      assert.equal(bookRes.reason, 'ROOM_NOT_BOOKABLE');
+    }
+
+    // 4. Sends dedicated captions & media for codes AND Vietnamese aliases
+    const p1 = await toolSendRoomPhotos({ room_id: 'PARKING' }, 'psid_park_1');
+    assert.equal(p1.success, true);
+    assert.equal(p1.is_gallery, true);
+    assert.equal(p1.room_id, 'PARKING');
+    assert.equal(p1.sent_attachments, 2);
+    assert.equal(p1.sent_videos, 1);
+    assert.equal(sb.getMessengerTexts('psid_park_1')[0], 'Hình ảnh chỗ đậu xe ô tô tại SODA HOUSE ạ:');
+
+    const p2 = await toolSendRoomPhotos({ room_id: 'chỗ đậu xe ô tô' }, 'psid_park_2');
+    assert.equal(p2.success, true);
+    assert.equal(p2.room_id, 'PARKING');
+    assert.equal(sb.getMessengerTexts('psid_park_2')[0], 'Hình ảnh chỗ đậu xe ô tô tại SODA HOUSE ạ:');
+
+    const m1 = await toolSendRoomPhotos({ room_id: 'THUE-XE-MAY' }, 'psid_bike_1');
+    assert.equal(m1.success, true);
+    assert.equal(m1.is_gallery, true);
+    assert.equal(m1.room_id, 'THUE-XE-MAY');
+    assert.equal(m1.sent_attachments, 2);
+    assert.equal(sb.getMessengerTexts('psid_bike_1')[0], 'Hình ảnh xe máy cho thuê tại SODA HOUSE ạ:');
+
+    const m2 = await toolSendRoomPhotos({ room_id: 'thuê xe máy' }, 'psid_bike_2');
+    assert.equal(m2.success, true);
+    assert.equal(m2.room_id, 'THUE-XE-MAY');
+    assert.equal(sb.getMessengerTexts('psid_bike_2')[0], 'Hình ảnh xe máy cho thuê tại SODA HOUSE ạ:');
+
+    // 5. When PARKING / THUE-XE-MAY have NO media yet (even though CANH-QUAN HAS images),
+    //    must return no_media_yet and NEVER fall back to CANH-QUAN
+    const sbEmpty = useSandbox({
+      rooms: [
+        {
+          room_id: 'CANH-QUAN',
+          room_name: 'Cảnh quan & Sân thượng',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '999',
+        },
+        {
+          room_id: 'PARKING',
+          room_name: 'Chỗ đậu xe ô tô SODA HOUSE',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+        },
+      ],
+    });
+
+    const emptyPark = await toolSendRoomPhotos({ room_id: 'PARKING' }, 'psid_park_empty');
+    assert.equal(emptyPark.success, false);
+    assert.equal(emptyPark.is_gallery, true);
+    assert.equal(emptyPark.no_media_yet, true);
+    assert.equal(sbEmpty.getMessengerTexts('psid_park_empty').length, 0);
+
+    const emptyBike = await toolSendRoomPhotos({ room_id: 'thuê xe máy' }, 'psid_bike_empty');
+    assert.equal(emptyBike.success, false);
+    assert.equal(emptyBike.is_gallery, true);
+    assert.equal(emptyBike.no_media_yet, true);
+    assert.equal(sbEmpty.getMessengerTexts('psid_bike_empty').length, 0);
+  });
 });
