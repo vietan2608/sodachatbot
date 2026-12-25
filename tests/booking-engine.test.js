@@ -2545,4 +2545,138 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(emptyBike.no_media_yet, true);
     assert.equal(sbEmpty.getMessengerTexts('psid_bike_empty').length, 0);
   });
+
+  it('TC47: blocks duplicate room media sends within same chat session, hydrates sent media after restart, allows explicit resend, and includes parking/motorbike guidance', async () => {
+    const sb = useSandbox({
+      rooms: [
+        {
+          room_id: 'DON-TC',
+          room_name: 'Phòng Tiêu Chuẩn',
+          max_guests: '2',
+          total_units: '2',
+          price_weekday: '450.000 ₫',
+          price_weekend: '450.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          image_attachment_ids: '101',
+        },
+        {
+          room_id: 'DON-VD',
+          room_name: 'Phòng View Đồi',
+          max_guests: '2',
+          total_units: '2',
+          price_weekday: '600.000 ₫',
+          price_weekend: '600.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+          image_attachment_ids: '201,202',
+          video_attachment_ids: '209',
+        },
+        {
+          room_id: 'PARKING',
+          room_name: 'Chỗ đậu xe ô tô SODA HOUSE',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '701',
+        },
+        {
+          room_id: 'THUE-XE-MAY',
+          room_name: 'Dịch vụ thuê xe máy SODA HOUSE',
+          max_guests: '0',
+          total_units: '0',
+          price_weekday: '0 ₫',
+          price_weekend: '0 ₫',
+          deposit_pct: '0',
+          cleaning_buffer_hrs: '0',
+          image_attachment_ids: '801',
+        },
+      ],
+    });
+
+    const psid = 'psid_xuan_phuong';
+    // 1. First send of DON-VD succeeds
+    const first = await toolSendRoomPhotos({ room_id: 'DON-VD' }, psid);
+    assert.equal(first.success, true);
+    assert.equal(first.sent_attachments, 2);
+    assert.equal(first.sent_videos, 1);
+    assert.ok(!first.already_sent);
+    const countAfterFirst = sb.messengerLog.filter(
+      (e) => e.type === 'api' && e.payload?.recipient?.id === psid
+    ).length;
+
+    // 2. Follow-up question "có view 2 bên luôn phải không?" -> blocked from resending DON-VD
+    const dup = await toolSendRoomPhotos(
+      { room_id: 'DON-VD' },
+      psid,
+      { userText: 'Phòng này có view 2 bên luôn phải không?' }
+    );
+    assert.equal(dup.success, true);
+    assert.equal(dup.already_sent, true);
+    assert.equal(dup.skipped_duplicate, true);
+    assert.equal(dup.sent_attachments, 0);
+    assert.equal(dup.sent_videos, 0);
+    assert.equal(
+      sb.messengerLog.filter((e) => e.type === 'api' && e.payload?.recipient?.id === psid).length,
+      countAfterFirst
+    );
+
+    // 3. room_id: "ALL" skips already-sent DON-VD and only sends DON-TC
+    const allRes = await toolSendRoomPhotos({ room_id: 'ALL' }, psid);
+    assert.equal(allRes.success, true);
+    assert.deepEqual(
+      allRes.rooms_sent.map((r) => r.room_id),
+      ['DON-TC']
+    );
+    assert.deepEqual(allRes.skipped_already_sent_rooms, ['DON-VD']);
+
+    // 4. Explicit resend request or force_resend: true allows resending DON-VD
+    const resend = await toolSendRoomPhotos(
+      { room_id: 'DON-VD' },
+      psid,
+      { userText: 'Gửi lại ảnh phòng view đồi giúp mình nha' }
+    );
+    assert.equal(resend.success, true);
+    assert.ok(!resend.already_sent);
+    assert.equal(resend.sent_attachments, 2);
+
+    // 5. Cold-start hydration detects recently sent media captions (< 2h) and suppresses resend
+    clearConversationState();
+    const restartPsid = 'psid_after_restart';
+    setMessengerHistoryFetcher(async (req) => {
+      if (req.type === 'thread') {
+        return {
+          ownerId: 'page_1',
+          messages: [
+            {
+              mid: 'm_old_cap',
+              role: 'model',
+              text: 'Phòng View Đồi (600.000đ/đêm - chuẩn 2 khách):',
+              createdTimeMs: Date.parse('2026-12-22T01:50:00Z'), // 10 min before DEFAULT_NOW_VN (02:00Z)
+            },
+          ],
+        };
+      }
+      return null;
+    });
+    try {
+      await ensureConversationHistoryHydrated(restartPsid);
+      const afterRestartDup = await toolSendRoomPhotos({ room_id: 'DON-VD' }, restartPsid);
+      assert.equal(afterRestartDup.already_sent, true);
+      assert.equal(afterRestartDup.skipped_duplicate, true);
+      assert.equal(afterRestartDup.sent_attachments, 0);
+    } finally {
+      resetMessengerHistoryFetcher();
+    }
+
+    // 6. PARKING & THUE-XE-MAY instruction notes include exact required guidance
+    const parkRes = await toolSendRoomPhotos({ room_id: 'PARKING' }, 'psid_park_note');
+    assert.ok(parkRes.instruction_note.includes('ngay trước cửa nhà như hình'));
+    const bikeRes = await toolSendRoomPhotos({ room_id: 'THUE-XE-MAY' }, 'psid_bike_note');
+    assert.ok(bikeRes.instruction_note.includes('120.000đ/ngày'));
+    assert.ok(bikeRes.instruction_note.includes('150.000đ/ngày'));
+  });
 });
