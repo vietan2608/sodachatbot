@@ -14,6 +14,7 @@ import {
 import { nowMs, formatVnDateTime } from '../utils/clock.js';
 
 let sheetsAdapter = null;
+let liveInventoryOverlay = null;
 
 export function setSheetsAdapter(adapter) {
   sheetsAdapter = adapter || null;
@@ -21,6 +22,14 @@ export function setSheetsAdapter(adapter) {
 
 export function resetSheetsAdapter() {
   sheetsAdapter = null;
+}
+
+export function setLiveInventoryOverlay(fn) {
+  liveInventoryOverlay = typeof fn === 'function' ? fn : null;
+}
+
+export function resetLiveInventoryOverlay() {
+  liveInventoryOverlay = null;
 }
 
 export const SHEET_TABS = Object.freeze({
@@ -343,9 +352,22 @@ export async function createBookingWithLock({
 
     const lockNowMs = nowMs();
     const effectiveBuffer = resolveRoomBufferHrs(room, cleaningBufferHrs);
+    const effectiveBookings =
+      typeof liveInventoryOverlay === 'function'
+        ? await liveInventoryOverlay({
+            rooms: [room],
+            bookings,
+            checkIn,
+            checkOut,
+            now: lockNowMs,
+          }).catch((err) => {
+            console.warn('[Sheets] liveInventoryOverlay warning:', err.message);
+            return bookings;
+          })
+        : bookings;
     const availability = findAvailableUnits({
       room,
-      bookings,
+      bookings: effectiveBookings,
       checkIn,
       checkOut,
       cleaningBufferHrs: effectiveBuffer,

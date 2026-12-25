@@ -4,6 +4,7 @@ import 'dotenv/config';
 import {
   getGohostPropertyMeta,
   syncGohostBookingsWindow,
+  syncGohostRoomBlocksWindow,
   listGohostWebhooks,
   registerGohostWebhook,
   pingGohostWebhook,
@@ -17,6 +18,8 @@ function parseArgs(argv) {
   const args = {
     apply: false,
     linkManual: false,
+    syncBlocks: false,
+    blocksOnly: false,
     doctor: false,
     daysBack: 2,
     daysForward: 90,
@@ -32,7 +35,11 @@ function parseArgs(argv) {
     if (a === '--apply') args.apply = true;
     else if (a === '--dry-run') args.apply = false;
     else if (a === '--link-manual') args.linkManual = true;
-    else if (a === '--doctor') args.doctor = true;
+    else if (a === '--sync-blocks') args.syncBlocks = true;
+    else if (a === '--blocks-only') {
+      args.syncBlocks = true;
+      args.blocksOnly = true;
+    } else if (a === '--doctor') args.doctor = true;
     else if (a.startsWith('--days-back=')) args.daysBack = Number(a.split('=')[1]) || 2;
     else if (a.startsWith('--days-forward=')) args.daysForward = Number(a.split('=')[1]) || 90;
     else if (a === '--list-webhooks') args.listWebhooks = true;
@@ -227,31 +234,59 @@ async function main() {
   }
 
   const dryRun = !args.apply;
-  const summary = await syncGohostBookingsWindow({
-    daysBack: args.daysBack,
-    daysForward: args.daysForward,
-    linkExistingManual: args.linkManual,
-    dryRun,
-  });
+  if (!args.blocksOnly) {
+    const summary = await syncGohostBookingsWindow({
+      daysBack: args.daysBack,
+      daysForward: args.daysForward,
+      linkExistingManual: args.linkManual,
+      dryRun,
+    });
 
-  console.log(`\n=== GOHOST SYNC RESULT (${dryRun ? 'DRY RUN' : 'APPLIED'}) ===`);
-  console.log(
-    JSON.stringify(
-      {
-        windowsQueried: summary.windowsQueried,
-        fetchedBookings: summary.fetchedBookings,
-        created: summary.created,
-        linked: summary.linked,
-        updated: summary.updated,
-        cancelled: summary.cancelled,
-        skipped: summary.skipped,
-        unmapped: summary.unmapped,
-        actions: summary.actions,
-      },
-      null,
-      2
-    )
-  );
+    console.log(`\n=== GOHOST SYNC RESULT (${dryRun ? 'DRY RUN' : 'APPLIED'}) ===`);
+    console.log(
+      JSON.stringify(
+        {
+          windowsQueried: summary.windowsQueried,
+          fetchedBookings: summary.fetchedBookings,
+          created: summary.created,
+          linked: summary.linked,
+          updated: summary.updated,
+          cancelled: summary.cancelled,
+          skipped: summary.skipped,
+          unmapped: summary.unmapped,
+          actions: summary.actions,
+        },
+        null,
+        2
+      )
+    );
+  }
+
+  if (args.syncBlocks) {
+    const blocksSummary = await syncGohostRoomBlocksWindow({
+      daysForward: args.daysForward,
+      dryRun,
+    });
+    console.log(`\n=== GOHOST BLOCKS SYNC RESULT (${dryRun ? 'DRY RUN' : 'APPLIED'}) ===`);
+    console.log(
+      JSON.stringify(
+        {
+          startDate: blocksSummary.startDate,
+          endDate: blocksSummary.endDate,
+          apiCalls: blocksSummary.apiCalls,
+          scannedNights: blocksSummary.scannedNights,
+          failedNights: blocksSummary.failedNights,
+          created: blocksSummary.created,
+          updated: blocksSummary.updated,
+          released: blocksSummary.released,
+          skipped: blocksSummary.skipped,
+          actions: blocksSummary.actions,
+        },
+        null,
+        2
+      )
+    );
+  }
 }
 
 main().catch((err) => {

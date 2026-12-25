@@ -9,8 +9,12 @@ import {
   verifyGohostWebhookSignature,
   syncGohostBookingToSheet,
   syncGohostBookingsWindow,
+  syncGohostRoomBlocksWindow,
   extractGohostIdFromNote,
+  clearGohostState,
 } from '../src/services/gohost.js';
+import { createBookingWithLock } from '../src/services/sheets.js';
+import { addVnDays } from '../src/utils/availability.js';
 import { toolCheckAvailability, toolCreateBookingAndQr } from '../src/services/ai.js';
 import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
 import {
@@ -594,5 +598,243 @@ describe('GoHost PMS two-way integration', () => {
     assert.ok(calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYHOLD2/cancel')));
     assert.equal(row3.status, 'HOLD');
     assert.ok(!calls.some((c) => c.method === 'POST' && c.path.endsWith('/GOYHOLD3/cancel')));
+  });
+
+  it('GH07: syncGohostRoomBlocksWindow detects manual calendar blocks via chunk-and-bisect, coalesces GH-BLOCK-* rows, handles 429 safely, and releases unblocked rows', async () => {
+    // True availability simulation: DON-TC (3 units) blocked 2 units on 2027-02-06..07,
+    // blocked all 3 units on 2027-02-08..14. DON-VD has 1 real OTA booking on 2027-02-08..10.
+    const blockedCountByRoomDate = (roomId, dateStr) => {
+      if (roomId === 'DON-TC') {
+        if (dateStr === '2027-02-06' || dateStr === '2027-02-07') return 2;
+        if (dateStr >= '2027-02-08' && dateStr <= '2027-02-14') return 3;
+      }
+      return 0;
+    };
+    const otaVdBookedDates = new Set(['2027-02-08', '2027-02-09']);
+    let simulate429 = false;
+    let searchCalls = 0;
+
+    const { sb } = setupSandboxWithGohost({
+      bookings: [
+        {
+          booking_id: 'GH-GOYVD1',
+          created_at: '2026-12-22 08:00:00',
+          psid: '',
+          customer_name: 'OTA Guest',
+          phone: '',
+          room_id: 'DON-VD',
+          unit_no: '',
+          check_in: '2027-02-08 14:00:00',
+          check_out: '2027-02-10 12:00:00',
+          guests: '2',
+          total_amount: '1200000',
+          deposit_amount: '0',
+          status: 'BLOCKED',
+          hold_expires_at: '',
+          note: '[GOHOST_ID:GOYVD1] [SRC:booking]',
+        },
+      ],
+      handler: (req) => {
+        if (req.method === 'GET' && req.path.includes('/room_types/search')) {
+          searchCalls += 1;
+          if (simulate429) {
+            return { status: 429, body: { message: 'Too many requests' } };
+          }
+          const urlObj = new URL(req.url);
+          const inD = urlObj.searchParams.get('checkin_date');
+          const outD = urlObj.searchParams.get('checkout_date');
+          const roomDefs = [
+            { id: 'rt-tc', sheetId: 'DON-TC', qty: 3 },
+            { id: 'rt-vd', sheetId: 'DON-VD', qty: 3 },
+            { id: 'rt-doi3', sheetId: 'DOI-3NG', qty: 1 },
+          ];
+          const data = [];
+          for (const rd of roomDefs) {
+            let minFree = rd.qty;
+            let d = inD;
+            while (d < outD) {
+              const booked = rd.sheetId === 'DON-VD' && otaVdBookedDates.has(d) ? 1 : 0;
+              const blocked = blockedCountByRoomDate(rd.sheetId, d);
+              minFree = Math.min(minFree, Math.max(0, rd.qty - booked - blocked));
+              d = addVnDays(d, 1);
+            }
+            if (minFree > 0) {
+              data.push({ room_types: { id: rd.id, quantity: minFree } });
+            }
+          }
+          return { status: 200, body: { data, success: true } };
+        }
+        return { status: 200, body: { success: true } };
+      },
+    });
+
+    // 1. 429 failure fails safely: 0 blocks created, failedNights > 0
+    simulate429 = true;
+    const failRes = await syncGohostRoomBlocksWindow({
+      startDate: '2027-02-01',
+      endDate: '2027-02-20',
+    });
+    assert.equal(failRes.created, 0);
+    assert.equal(failRes.released, 0);
+    assert.equal(failRes.scannedNights, 0);
+    assert.equal(failRes.failedNights, 19);
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 1);
+
+    // 2. Normal scan across 40 days coalesces DON-TC into exactly 3 GH-BLOCK-* rows
+    //    (slots 1 & 2: 2027-02-06 -> 2027-02-15, slot 3: 2027-02-08 -> 2027-02-15)
+    //    and does NOT double-block DON-VD.
+    simulate429 = false;
+    searchCalls = 0;
+    const sync1 = await syncGohostRoomBlocksWindow({
+      startDate: '2027-02-01',
+      endDate: '2027-03-13',
+    });
+    assert.equal(sync1.ok, true);
+    assert.equal(sync1.failedNights, 0);
+    assert.equal(sync1.scannedNights, 40);
+    assert.ok(searchCalls < 40, `Expected chunk-and-bisect < 40 calls, got ${searchCalls}`);
+    assert.equal(sync1.created, 3);
+    assert.equal(sync1.released, 0);
+
+    const blockRows = sb
+      .getTabObjects('BOOKINGS')
+      .filter((r) => String(r.booking_id).startsWith('GH-BLOCK-'));
+    assert.equal(blockRows.length, 3);
+    assert.ok(blockRows.every((r) => r.room_id === 'DON-TC' && r.status === 'BLOCKED'));
+    const spans = blockRows
+      .map((r) => `${r.check_in.slice(0, 10)}->${r.check_out.slice(0, 10)}`)
+      .sort();
+    assert.deepEqual(spans, [
+      '2027-02-06->2027-02-15',
+      '2027-02-06->2027-02-15',
+      '2027-02-08->2027-02-15',
+    ]);
+
+    // 3. Running again is idempotent (0 created, 0 released, 3 skipped)
+    const sync2 = await syncGohostRoomBlocksWindow({
+      startDate: '2027-02-01',
+      endDate: '2027-03-13',
+    });
+    assert.equal(sync2.created, 0);
+    assert.equal(sync2.released, 0);
+    assert.equal(sync2.skipped, 3);
+
+    // 4. Unblock all rooms on GoHost -> all 3 GH-BLOCK-* rows automatically released (CANCELLED)
+    setGohostTransport((req) => {
+      if (req.method === 'GET' && req.path === '/properties') {
+        return {
+          status: 200,
+          body: {
+            data: [
+              {
+                id: 'tenant-soda-1',
+                title: 'Soda House Đà Lạt',
+                room_types: [
+                  { id: 'rt-tc', title: 'Phòng tiêu chuẩn', quantity: 3, rate_plans: [{ id: 'rp-tc', is_default: true }] },
+                  { id: 'rt-vd', title: 'Phòng view đồi', quantity: 3, rate_plans: [{ id: 'rp-vd', is_default: true }] },
+                  { id: 'rt-doi3', title: 'Phòng double nhỏ', quantity: 1, rate_plans: [{ id: 'rp-doi3', is_default: true }] },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      if (req.method === 'GET' && req.path.includes('/room_types/search')) {
+        const urlObj = new URL(req.url);
+        const inD = urlObj.searchParams.get('checkin_date');
+        const outD = urlObj.searchParams.get('checkout_date');
+        let vdFree = 3;
+        let d = inD;
+        while (d < outD) {
+          if (otaVdBookedDates.has(d)) vdFree = 2;
+          d = addVnDays(d, 1);
+        }
+        return {
+          status: 200,
+          body: {
+            data: [
+              { room_types: { id: 'rt-tc', quantity: 3 } },
+              { room_types: { id: 'rt-vd', quantity: vdFree } },
+              { room_types: { id: 'rt-doi3', quantity: 1 } },
+            ],
+            success: true,
+          },
+        };
+      }
+      return { status: 200, body: { success: true } };
+    });
+    const sync3 = await syncGohostRoomBlocksWindow({
+      startDate: '2027-02-01',
+      endDate: '2027-03-13',
+    });
+    assert.equal(sync3.created, 0);
+    assert.equal(sync3.released, 3);
+    const releasedRows = sb
+      .getTabObjects('BOOKINGS')
+      .filter((r) => String(r.booking_id).startsWith('GH-BLOCK-'));
+    assert.ok(
+      releasedRows.every(
+        (r) => r.status === 'CANCELLED' && String(r.note).includes('[GOHOST_BLOCK_RELEASED]')
+      )
+    );
+  });
+
+  it('GH08: Layer 1 real-time overlay hides GoHost-blocked rooms in toolCheckAvailability and blocks createBookingWithLock immediately', async () => {
+    clearGohostState();
+    setupSandboxWithGohost({
+      bookings: [], // Sheet is completely empty (not yet synced!)
+      handler: (req) => {
+        if (req.method === 'GET' && req.path.includes('/room_types/search')) {
+          // GoHost reports DON-TC = 0 (all 3 units manually blocked), DON-VD = 3
+          return {
+            status: 200,
+            body: {
+              data: [
+                { room_types: { id: 'rt-vd', quantity: 3 } },
+                { room_types: { id: 'rt-doi3', quantity: 1 } },
+              ],
+              success: true,
+            },
+          };
+        }
+        return { status: 200, body: { success: true } };
+      },
+    });
+
+    // 1. toolCheckAvailability immediately excludes blocked DON-TC while showing DON-VD
+    const avail = await toolCheckAvailability({
+      check_in: '2027-02-08 14:00',
+      check_out: '2027-02-10 12:00',
+      guests: 2,
+    });
+    assert.ok(!avail.available_rooms.some((r) => r.room_id === 'DON-TC'));
+    assert.ok(avail.available_rooms.some((r) => r.room_id === 'DON-VD'));
+
+    // 2. createBookingWithLock refuses DON-TC immediately (NO_AVAILABLE_UNIT)
+    const bookBlocked = await createBookingWithLock({
+      roomId: 'DON-TC',
+      checkIn: '2027-02-08 14:00',
+      checkOut: '2027-02-10 12:00',
+      psid: 'psid_gh08',
+      guestName: 'Test Guest',
+      guestPhone: '0901234567',
+      guestsCount: 2,
+      status: 'HOLD',
+    });
+    assert.equal(bookBlocked.success, false);
+    assert.equal(bookBlocked.reason, 'NO_AVAILABLE_UNIT');
+
+    // 3. DON-VD remains bookable normally
+    const bookOpen = await createBookingWithLock({
+      roomId: 'DON-VD',
+      checkIn: '2027-02-08 14:00',
+      checkOut: '2027-02-10 12:00',
+      psid: 'psid_gh08',
+      guestName: 'Test Guest',
+      guestPhone: '0901234567',
+      guestsCount: 2,
+      status: 'HOLD',
+    });
+    assert.equal(bookOpen.success, true);
   });
 });

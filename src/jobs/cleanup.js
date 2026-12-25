@@ -8,15 +8,18 @@ import { flushDueDepositConfirmations } from '../services/deposit-confirm.js';
 import {
   isGohostEnabled,
   syncGohostBookingsWindow,
+  syncGohostRoomBlocksWindow,
   cancelBookingOnGohost,
 } from '../services/gohost.js';
 
 const CLEANUP_INTERVAL_MS = 2 * 60 * 1000;
 const GOHOST_PULL_INTERVAL_MS = 10 * 60 * 1000;
+const GOHOST_BLOCKS_PULL_INTERVAL_MS = 15 * 60 * 1000;
 const MS_24_HOURS = 24 * 60 * 60 * 1000;
 
 let isCleanupRunning = false;
 let lastGohostPullMs = 0;
+let lastGohostBlocksPullMs = 0;
 
 function isAwaitingReceiptReview(booking) {
   const bookingId = String(booking.booking_id || '').trim();
@@ -59,6 +62,14 @@ export async function runHoldCleanupOnce() {
       lastGohostPullMs = currentNowMs;
       await syncGohostBookingsWindow({ daysBack: 1, daysForward: 60 }).catch((err) => {
         console.warn('[Cleanup] GoHost safety pull failed:', err.message);
+      });
+    }
+
+    // Pull manual calendar blocks / maintenance from GoHost every 15 minutes (after bookings pull)
+    if (isGohostEnabled() && currentNowMs - lastGohostBlocksPullMs >= GOHOST_BLOCKS_PULL_INTERVAL_MS) {
+      lastGohostBlocksPullMs = currentNowMs;
+      await syncGohostRoomBlocksWindow({ daysForward: 60 }).catch((err) => {
+        console.warn('[Cleanup] GoHost blocks sync failed:', err.message);
       });
     }
     const [bookings, customers] = await Promise.all([

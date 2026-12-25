@@ -53,6 +53,8 @@ import {
   isGohostEnabled,
   pushHoldBookingToGohost,
   extractGohostIdFromNote,
+  overlayGohostLiveBlocks,
+  syncGohostRoomBlocksWindow,
 } from './gohost.js';
 
 const DEFAULT_MESSAGE_DEBOUNCE_MS = 2500;
@@ -663,6 +665,27 @@ export async function toolCheckAvailability({
   ]);
   const rooms = rawRooms.filter(isBookableRoom);
 
+  let effectiveBookings = bookings;
+  if (isGohostEnabled()) {
+    const overlay = await overlayGohostLiveBlocks({
+      rooms,
+      bookings,
+      checkIn: check_in,
+      checkOut: check_out,
+    }).catch((err) => {
+      console.warn('[AI] overlayGohostLiveBlocks warning:', err.message);
+      return { bookings, detectedDeficits: [], usedLiveCheck: false };
+    });
+    effectiveBookings = overlay.bookings;
+    if (overlay.detectedDeficits.length > 0) {
+      const inDate = getVnDateParts(reqInMs).dateStr;
+      const outDate = getVnDateParts(reqOutMs).dateStr;
+      syncGohostRoomBlocksWindow({ startDate: inDate, endDate: outDate }).catch((err) => {
+        console.warn('[AI] background syncGohostRoomBlocksWindow warning:', err.message);
+      });
+    }
+  }
+
   const {
     matchedRooms: targetRooms,
     isSpecificSingleRoom,
@@ -675,7 +698,7 @@ export async function toolCheckAvailability({
 
   const stayEval = evaluateStayAvailability({
     rooms: targetRooms,
-    bookings,
+    bookings: effectiveBookings,
     checkIn: check_in,
     checkOut: check_out,
     guests: guestCount,
@@ -704,7 +727,7 @@ export async function toolCheckAvailability({
     if (isScopedQuery) {
       wholeEval = evaluateStayAvailability({
         rooms,
-        bookings,
+        bookings: effectiveBookings,
         checkIn: check_in,
         checkOut: check_out,
         guests: guestCount,
@@ -770,7 +793,7 @@ export async function toolCheckAvailability({
     const candidateRooms = isScopedQuery ? rooms : targetRooms;
     const mattressEval = evaluateStayAvailability({
       rooms: candidateRooms,
-      bookings,
+      bookings: effectiveBookings,
       checkIn: check_in,
       checkOut: check_out,
       guests: guestCount,

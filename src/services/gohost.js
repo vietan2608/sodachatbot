@@ -5,18 +5,25 @@ import {
   appendExternalBookingRow,
   updateBookingStatus,
   withRoomLock,
+  setLiveInventoryOverlay,
 } from './sheets.js';
 import {
   isBookableRoom,
   normalizeViText,
   getVnDateParts,
   parseVndAmount,
+  findAvailableUnits,
+  addVnDays,
+  parseVnDateTime,
 } from '../utils/availability.js';
 import { nowMs, formatVnDateTime } from '../utils/clock.js';
 
 const DEFAULT_BASE_URL = 'https://platform.gohost.vn/pms/api/public/v1';
 const META_CACHE_TTL_MS = 30 * 60 * 1000;
+const AVAILABILITY_CACHE_TTL_MS = 15 * 1000;
 const MAX_BOOKINGS_WINDOW_DAYS = 29; // GoHost API enforces <= 30 days per request
+const BLOCK_SCAN_MAX_FLAT_DAYS = 25;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 const WEBHOOK_MAX_SKEW_SEC = 300;
 const CANCELLED_STATUSES = new Set(['cancelled', 'canceled', 'no_show']);
 const GOHOST_ID_RE = /\[GOHOST_ID:([^\]]+)\]/i;
@@ -28,17 +35,28 @@ let gohostTransport = null;
 let disabledForTests = false;
 let cachedMeta = null;
 let cachedMetaAtMs = 0;
+const availabilitySearchCache = new Map();
+
+function clearAvailabilityCache() {
+  availabilitySearchCache.clear();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function setGohostTransport(fn) {
   gohostTransport = typeof fn === 'function' ? fn : null;
   cachedMeta = null;
   cachedMetaAtMs = 0;
+  clearAvailabilityCache();
 }
 
 export function resetGohostTransport() {
   gohostTransport = null;
   cachedMeta = null;
   cachedMetaAtMs = 0;
+  clearAvailabilityCache();
 }
 
 export function setGohostDisabledForTests(flag) {
@@ -48,6 +66,7 @@ export function setGohostDisabledForTests(flag) {
 export function clearGohostState() {
   cachedMeta = null;
   cachedMetaAtMs = 0;
+  clearAvailabilityCache();
 }
 
 function getBaseUrl() {
@@ -188,24 +207,34 @@ async function gohostFetch(endpointPath, { method = 'GET', body = undefined } = 
     fetchOptions.body = JSON.stringify(body);
   }
 
-  const res = await fetch(url, fetchOptions);
-  const text = await res.text();
-  let data = null;
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = { raw: text.slice(0, 300) };
-  }
+  const maxAttempts = method.toUpperCase() === 'GET' ? 3 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const res = await fetch(url, fetchOptions);
+    const text = await res.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { raw: text.slice(0, 300) };
+    }
 
-  if (!res.ok) {
-    const msg = data?.message || `GoHost HTTP ${res.status}`;
-    const err = new Error(msg);
-    err.status = res.status;
-    err.responseData = data;
-    throw err;
-  }
+    if (res.status === 429 && attempt < maxAttempts) {
+      const retryAfterSec = Number(res.headers.get('retry-after') || 0);
+      const waitMs = retryAfterSec > 0 ? Math.min(retryAfterSec * 1000, 5000) : attempt === 1 ? 1500 : 3500;
+      await sleep(waitMs);
+      continue;
+    }
 
-  return data;
+    if (!res.ok) {
+      const msg = data?.message || `GoHost HTTP ${res.status}`;
+      const err = new Error(msg);
+      err.status = res.status;
+      err.responseData = data;
+      throw err;
+    }
+
+    return data;
+  }
 }
 
 /**
@@ -597,10 +626,11 @@ export async function syncGohostBookingToSheet(
         if (byPhone) return { row: byPhone, tier: 'phone_date' };
       }
 
-      // Tier 4: Initial sync only — link 1-1 with unlinked manual sheet entries (no psid)
+      // Tier 4: Initial sync only — link 1-1 with unlinked manual sheet entries (no psid, not GH-BLOCK-*)
       if (linkExistingManual && sheetRoomId && rm.checkinDate && rm.checkoutDate) {
         const byManual = rows.find((r) => {
           if (claimedRowIndexes.has(r._rowIndex)) return false;
+          if (String(r.booking_id || '').trim().startsWith('GH-BLOCK-')) return false;
           if (String(r.psid || '').trim()) return false;
           const st = String(r.status || '').trim().toUpperCase();
           if (st === 'CANCELLED') return false;
@@ -836,6 +866,7 @@ export async function syncGohostBookingToSheet(
       actions.push({ action: 'cancel_orphan', bookingId: rowId, gohostId: booking.id });
     }
 
+    clearAvailabilityCache();
     return { ok: true, gohostId: booking.id, sourceName: booking.sourceName, ...stats, actions };
   });
 }
@@ -1031,6 +1062,7 @@ export async function pushHoldBookingToGohost(booking) {
       console.warn(`[GoHost] Confirm HOLD booking warning for ${gohostId}:`, err.message);
     }
 
+    clearAvailabilityCache();
     console.log(`[GoHost] Locked HOLD ${bookingId} -> ${gohostId} (confirmed=${confirmed}, 30m hold)`);
     return { ok: true, gohostId, gohostRoomId, confirmed, holdLocked: true };
   });
@@ -1210,6 +1242,7 @@ export async function pushConfirmedBookingToGohost(booking, { paidAmount = 0 } =
       }
     }
 
+    clearAvailabilityCache();
     console.log(
       `[GoHost] Pushed ${bookingId} -> ${gohostId} (confirmed=${confirmed}, paymentRecorded=${paymentRecorded})`
     );
@@ -1235,12 +1268,665 @@ export async function cancelBookingOnGohost(booking, reason = 'Hủy đơn từ 
       method: 'POST',
       body: { reason },
     });
+    clearAvailabilityCache();
     console.log(`[GoHost] Cancelled linked booking ${gohostId}`);
     return { ok: true, gohostId };
   } catch (err) {
     console.error(`[GoHost] Cancel booking failed for ${gohostId}:`, err.message);
     return { ok: false, gohostId, error: err.message };
   }
+}
+
+/**
+ * Fetch real-time remaining available room quantities from GoHost
+ * (`GET /properties/{tid}/room_types/search`), which automatically subtracts
+ * bookings, maintenance schedules, AND manual calendar blocks.
+ */
+export async function fetchGohostAvailableQuantities({
+  checkinDate,
+  checkoutDate,
+  meta: providedMeta = null,
+  skipCache = false,
+} = {}) {
+  const inDate = normalizeDateOnly(checkinDate);
+  const outDate = normalizeDateOnly(checkoutDate);
+  if (!inDate || !outDate || outDate <= inDate) {
+    return { ok: false, error: 'invalid_dates', availableBySheetRoomId: new Map() };
+  }
+
+  const cacheKey = `${inDate}_${outDate}`;
+  const currentNow = nowMs();
+  if (!skipCache && availabilitySearchCache.has(cacheKey)) {
+    const cached = availabilitySearchCache.get(cacheKey);
+    if (currentNow - cached.cachedAtMs < AVAILABILITY_CACHE_TTL_MS) {
+      return { ok: true, availableBySheetRoomId: new Map(cached.map), fromCache: true };
+    }
+    availabilitySearchCache.delete(cacheKey);
+  }
+
+  const meta = providedMeta || (await getGohostPropertyMeta());
+  const qs = new URLSearchParams({
+    checkin_date: inDate,
+    checkout_date: outDate,
+  });
+
+  let res;
+  try {
+    res = await gohostFetch(`/properties/${meta.tenantId}/room_types/search?${qs.toString()}`);
+  } catch (err) {
+    return { ok: false, status: Number(err?.status || 0), error: err.message, availableBySheetRoomId: new Map() };
+  }
+
+  if (!Array.isArray(res?.data)) {
+    return { ok: false, error: 'invalid_search_response', availableBySheetRoomId: new Map() };
+  }
+
+  const availableBySheetRoomId = new Map();
+  for (const mapping of meta.byRoomTypeId.values()) {
+    if (mapping.sheetRoomId) {
+      availableBySheetRoomId.set(mapping.sheetRoomId, 0);
+    }
+  }
+
+  for (const item of res.data) {
+    const rt = item?.room_types || item;
+    if (!rt || typeof rt !== 'object') continue;
+    const rtId = String(rt.id || '').trim();
+    const qty = Math.max(0, Number(rt.quantity ?? 0));
+    let sheetRoomId = '';
+    if (rtId && meta.byRoomTypeId.has(rtId)) {
+      sheetRoomId = meta.byRoomTypeId.get(rtId).sheetRoomId;
+    } else if (rt.title) {
+      const norm = normalizeRoomKey(rt.title);
+      if (norm && meta.byNormalizedTitle.has(norm)) {
+        sheetRoomId = meta.byNormalizedTitle.get(norm).sheetRoomId;
+      }
+    }
+    if (sheetRoomId) {
+      availableBySheetRoomId.set(sheetRoomId, qty);
+    }
+  }
+
+  availabilitySearchCache.set(cacheKey, {
+    cachedAtMs: currentNow,
+    map: new Map(availableBySheetRoomId),
+  });
+
+  return { ok: true, availableBySheetRoomId, fromCache: false };
+}
+
+/**
+ * Layer 1 (real-time guard): Check GoHost live availability for [checkIn, checkOut]
+ * and inject temporary synthetic BLOCKED rows into the returned bookings copy whenever
+ * GoHost has fewer free units than Google Sheet (e.g., manual calendar blocks / maintenance).
+ * Fail-safe: on API error/429/invalid payload, returns the original bookings untouched.
+ */
+export async function overlayGohostLiveBlocks({
+  rooms = [],
+  bookings = [],
+  checkIn,
+  checkOut,
+  now = nowMs(),
+} = {}) {
+  if (!isGohostEnabled()) {
+    return { bookings, detectedDeficits: [], usedLiveCheck: false };
+  }
+
+  let inDate = '';
+  let outDate = '';
+  try {
+    inDate = getVnDateParts(parseVnDateTime(checkIn)).dateStr;
+    outDate = getVnDateParts(parseVnDateTime(checkOut)).dateStr;
+  } catch {
+    return { bookings, detectedDeficits: [], usedLiveCheck: false };
+  }
+  if (!inDate || !outDate || outDate <= inDate) {
+    return { bookings, detectedDeficits: [], usedLiveCheck: false };
+  }
+
+  let meta;
+  try {
+    meta = await getGohostPropertyMeta();
+  } catch (err) {
+    console.warn('[GoHost] overlayGohostLiveBlocks meta failed:', err.message);
+    return { bookings, detectedDeficits: [], usedLiveCheck: false };
+  }
+
+  const bookableRooms = (rooms || []).filter(isBookableRoom);
+  if (bookableRooms.length === 0) {
+    return { bookings, detectedDeficits: [], usedLiveCheck: false };
+  }
+
+  const fullRes = await fetchGohostAvailableQuantities({
+    checkinDate: inDate,
+    checkoutDate: outDate,
+    meta,
+  });
+  if (!fullRes.ok) {
+    return { bookings, detectedDeficits: [], usedLiveCheck: false };
+  }
+
+  const overallDeficits = [];
+  for (const room of bookableRooms) {
+    if (!meta.bySheetRoomId.has(String(room.room_id || '').trim())) continue;
+    const sheetFree = findAvailableUnits({ room, bookings, checkIn, checkOut, now }).availableUnits.length;
+    const ghFree = fullRes.availableBySheetRoomId.get(String(room.room_id || '').trim()) ?? 0;
+    if (ghFree < sheetFree) {
+      overallDeficits.push({
+        roomId: room.room_id,
+        sheetFree,
+        ghFree,
+        deficit: sheetFree - ghFree,
+      });
+    }
+  }
+
+  if (overallDeficits.length === 0) {
+    return { bookings, detectedDeficits: [], usedLiveCheck: true };
+  }
+
+  const nights = Math.max(
+    1,
+    Math.round((parseVnDateTime(outDate) - parseVnDateTime(inDate)) / MS_PER_DAY)
+  );
+  const syntheticRows = [];
+
+  if (nights === 1 || nights > 14) {
+    for (const d of overallDeficits) {
+      for (let slot = 1; slot <= d.deficit; slot += 1) {
+        syntheticRows.push({
+          booking_id: `GH-LIVE-BLOCK-${d.roomId}-${inDate}-${slot}`,
+          room_id: d.roomId,
+          unit_no: '',
+          check_in: `${inDate} 14:00:00`,
+          check_out: `${outDate} 12:00:00`,
+          status: 'BLOCKED',
+          hold_expires_at: '',
+          note: '[GOHOST_LIVE_BLOCK]',
+        });
+      }
+    }
+  } else {
+    // 2..14 nights: check night-by-night (concurrency 2) so exact blocked dates are flagged
+    const nightPairs = [];
+    for (let i = 0; i < nights; i += 1) {
+      nightPairs.push({ d1: addVnDays(inDate, i), d2: addVnDays(inDate, i + 1) });
+    }
+    const deficitRoomIds = new Set(overallDeficits.map((d) => String(d.roomId).trim()));
+    const deficitRooms = bookableRooms.filter((r) => deficitRoomIds.has(String(r.room_id).trim()));
+
+    for (let idx = 0; idx < nightPairs.length; idx += 2) {
+      const batch = nightPairs.slice(idx, idx + 2);
+      const batchResults = await Promise.all(
+        batch.map(async ({ d1, d2 }) => ({
+          d1,
+          d2,
+          res: await fetchGohostAvailableQuantities({ checkinDate: d1, checkoutDate: d2, meta }),
+        }))
+      );
+
+      for (const { d1, d2, res } of batchResults) {
+        if (!res.ok) {
+          for (const d of overallDeficits) {
+            for (let slot = 1; slot <= d.deficit; slot += 1) {
+              syntheticRows.push({
+                booking_id: `GH-LIVE-BLOCK-${d.roomId}-${d1}-${slot}`,
+                room_id: d.roomId,
+                unit_no: '',
+                check_in: `${d1} 14:00:00`,
+                check_out: `${d2} 12:00:00`,
+                status: 'BLOCKED',
+                hold_expires_at: '',
+                note: '[GOHOST_LIVE_BLOCK]',
+              });
+            }
+          }
+          continue;
+        }
+
+        for (const room of deficitRooms) {
+          const rid = String(room.room_id).trim();
+          const sheetFree = findAvailableUnits({
+            room,
+            bookings,
+            checkIn: `${d1} 14:00`,
+            checkOut: `${d2} 12:00`,
+            now,
+          }).availableUnits.length;
+          const ghFree = res.availableBySheetRoomId.get(rid) ?? 0;
+          const deficit = Math.max(0, sheetFree - ghFree);
+          for (let slot = 1; slot <= deficit; slot += 1) {
+            syntheticRows.push({
+              booking_id: `GH-LIVE-BLOCK-${rid}-${d1}-${slot}`,
+              room_id: rid,
+              unit_no: '',
+              check_in: `${d1} 14:00:00`,
+              check_out: `${d2} 12:00:00`,
+              status: 'BLOCKED',
+              hold_expires_at: '',
+              note: '[GOHOST_LIVE_BLOCK]',
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    bookings: syntheticRows.length > 0 ? [...bookings, ...syntheticRows] : bookings,
+    detectedDeficits: overallDeficits,
+    usedLiveCheck: true,
+  };
+}
+
+// Register Layer 1 real-time overlay automatically into sheets.js createBookingWithLock()
+setLiveInventoryOverlay(async ({ rooms, bookings, checkIn, checkOut, now }) => {
+  if (!isGohostEnabled()) return bookings;
+  const result = await overlayGohostLiveBlocks({ rooms, bookings, checkIn, checkOut, now });
+  return result.bookings;
+});
+
+/**
+ * Layer 2 (Sheet mirror): Detect manual room blocks / maintenance on GoHost across
+ * [startDate, endDate) using chunk-and-bisect against /room_types/search (minimizing API calls),
+ * coalesce consecutive nights into clean GH-BLOCK-* rows, and release old rows once unblocked.
+ */
+export async function syncGohostRoomBlocksWindow({
+  startDate = '',
+  endDate = '',
+  daysForward = 60,
+  dryRun = false,
+} = {}) {
+  if (!isGohostEnabled()) {
+    return { ok: false, skipped: true, reason: 'gohost_disabled' };
+  }
+
+  return withRoomLock('GOHOST_BLOCK_SYNC', async () => {
+    const meta = await getGohostPropertyMeta();
+    const todayStr = getVnDateParts(nowMs()).dateStr;
+    const rangeStart = normalizeDateOnly(startDate) || todayStr;
+    const rangeEnd =
+      normalizeDateOnly(endDate) ||
+      addDaysToDateStr(rangeStart, Math.max(1, Number(daysForward) || 60));
+
+    if (rangeEnd <= rangeStart) {
+      return {
+        ok: true,
+        dryRun,
+        startDate: rangeStart,
+        endDate: rangeEnd,
+        apiCalls: 0,
+        scannedNights: 0,
+        failedNights: 0,
+        created: 0,
+        updated: 0,
+        released: 0,
+        skipped: 0,
+        actions: [],
+      };
+    }
+
+    const [rawRooms, allBookings] = await Promise.all([getRooms(), getBookings()]);
+    const rooms = rawRooms.filter(
+      (r) => isBookableRoom(r) && meta.bySheetRoomId.has(String(r.room_id || '').trim())
+    );
+    const nonBlockBookings = allBookings.filter(
+      (b) => !String(b.booking_id || '').trim().startsWith('GH-BLOCK-')
+    );
+    const existingBlockRows = allBookings.filter((b) => {
+      const id = String(b.booking_id || '').trim();
+      const st = String(b.status || '').trim().toUpperCase();
+      return id.startsWith('GH-BLOCK-') && st !== 'CANCELLED' && st !== 'CANCELED';
+    });
+    const usedBookingIds = new Set(allBookings.map((b) => String(b.booking_id || '').trim()));
+
+    // Precompute Sheet free units (excluding GH-BLOCK-*) for every night in [rangeStart, rangeEnd)
+    const allDates = [];
+    let cur = rangeStart;
+    while (cur < rangeEnd) {
+      allDates.push(cur);
+      cur = addDaysToDateStr(cur, 1);
+    }
+
+    const currentNowMs = nowMs();
+    const sheetFreeByRoomDate = new Map();
+    for (const room of rooms) {
+      const rid = String(room.room_id).trim();
+      const dateMap = new Map();
+      for (const d of allDates) {
+        const nextD = addDaysToDateStr(d, 1);
+        const free = findAvailableUnits({
+          room,
+          bookings: nonBlockBookings,
+          checkIn: `${d} 14:00`,
+          checkOut: `${nextD} 12:00`,
+          now: currentNowMs,
+        }).availableUnits.length;
+        dateMap.set(d, free);
+      }
+      sheetFreeByRoomDate.set(rid, dateMap);
+    }
+
+    const scannedDates = new Set();
+    const failedDates = new Set();
+    const manualBlockedByRoomDate = new Map();
+    for (const room of rooms) {
+      manualBlockedByRoomDate.set(String(room.room_id).trim(), new Map());
+    }
+
+    let apiCalls = 0;
+
+    const scanSegment = async (segDates) => {
+      if (segDates.length === 0) return;
+      const segStart = segDates[0];
+      const segEnd = addDaysToDateStr(segDates[segDates.length - 1], 1);
+
+      let anyPossibleFree = false;
+      const maxSheetFreeInSeg = new Map();
+      for (const room of rooms) {
+        const rid = String(room.room_id).trim();
+        const dm = sheetFreeByRoomDate.get(rid);
+        let mx = 0;
+        for (const d of segDates) {
+          const val = dm.get(d) || 0;
+          if (val > mx) mx = val;
+        }
+        maxSheetFreeInSeg.set(rid, mx);
+        if (mx > 0) anyPossibleFree = true;
+      }
+
+      if (!anyPossibleFree) {
+        for (const d of segDates) {
+          scannedDates.add(d);
+          for (const room of rooms) {
+            manualBlockedByRoomDate.get(String(room.room_id).trim()).set(d, 0);
+          }
+        }
+        return;
+      }
+
+      if (!gohostTransport && apiCalls > 0) {
+        await sleep(150);
+      }
+      apiCalls += 1;
+      const res = await fetchGohostAvailableQuantities({
+        checkinDate: segStart,
+        checkoutDate: segEnd,
+        meta,
+        skipCache: true,
+      });
+
+      if (!res.ok) {
+        if (segDates.length === 1) {
+          failedDates.add(segDates[0]);
+        } else {
+          const mid = Math.ceil(segDates.length / 2);
+          await scanSegment(segDates.slice(0, mid));
+          await scanSegment(segDates.slice(mid));
+        }
+        return;
+      }
+
+      let allMatchUpperBound = true;
+      for (const room of rooms) {
+        const rid = String(room.room_id).trim();
+        const ghFree = res.availableBySheetRoomId.get(rid) ?? 0;
+        if (ghFree < (maxSheetFreeInSeg.get(rid) || 0)) {
+          allMatchUpperBound = false;
+          break;
+        }
+      }
+
+      if (allMatchUpperBound) {
+        for (const d of segDates) {
+          scannedDates.add(d);
+          for (const room of rooms) {
+            manualBlockedByRoomDate.get(String(room.room_id).trim()).set(d, 0);
+          }
+        }
+        return;
+      }
+
+      if (segDates.length === 1) {
+        const d = segDates[0];
+        scannedDates.add(d);
+        for (const room of rooms) {
+          const rid = String(room.room_id).trim();
+          const sheetFree = sheetFreeByRoomDate.get(rid).get(d) || 0;
+          const ghFree = res.availableBySheetRoomId.get(rid) ?? 0;
+          const blocked = Math.max(0, sheetFree - ghFree);
+          manualBlockedByRoomDate.get(rid).set(d, blocked);
+        }
+        return;
+      }
+
+      const mid = Math.ceil(segDates.length / 2);
+      await scanSegment(segDates.slice(0, mid));
+      await scanSegment(segDates.slice(mid));
+    };
+
+    // Partition allDates into flat-profile segments (identical sheetFree across all rooms,
+    // capped at BLOCK_SCAN_MAX_FLAT_DAYS) so stretches without bookings only take 1 API call.
+    const flatSegments = [];
+    let currentSeg = [];
+    let currentProfile = null;
+    for (const d of allDates) {
+      const profileKey = rooms
+        .map((r) => sheetFreeByRoomDate.get(String(r.room_id).trim()).get(d) || 0)
+        .join(',');
+      if (
+        currentSeg.length > 0 &&
+        (profileKey !== currentProfile || currentSeg.length >= BLOCK_SCAN_MAX_FLAT_DAYS)
+      ) {
+        flatSegments.push(currentSeg);
+        currentSeg = [];
+      }
+      currentSeg.push(d);
+      currentProfile = profileKey;
+    }
+    if (currentSeg.length > 0) {
+      flatSegments.push(currentSeg);
+    }
+
+    for (const seg of flatSegments) {
+      await scanSegment(seg);
+    }
+
+    // Coalesce consecutive nights per room & unit slot into clean GH-BLOCK-* spans
+    const desiredSpans = [];
+    for (const room of rooms) {
+      const rid = String(room.room_id).trim();
+      const dm = manualBlockedByRoomDate.get(rid);
+      let maxBlocked = 0;
+      for (const v of dm.values()) {
+        if (v > maxBlocked) maxBlocked = v;
+      }
+
+      for (let slot = 1; slot <= maxBlocked; slot += 1) {
+        let spanStart = null;
+        let prevDate = null;
+        for (const d of allDates) {
+          const blocked = scannedDates.has(d) ? dm.get(d) || 0 : 0;
+          if (blocked >= slot) {
+            if (!spanStart) {
+              spanStart = d;
+            } else if (prevDate && addDaysToDateStr(prevDate, 1) !== d) {
+              desiredSpans.push({
+                roomId: rid,
+                slot,
+                inDate: spanStart,
+                outDate: addDaysToDateStr(prevDate, 1),
+              });
+              spanStart = d;
+            }
+            prevDate = d;
+          } else if (spanStart) {
+            desiredSpans.push({
+              roomId: rid,
+              slot,
+              inDate: spanStart,
+              outDate: addDaysToDateStr(prevDate, 1),
+            });
+            spanStart = null;
+            prevDate = null;
+          }
+        }
+        if (spanStart && prevDate) {
+          desiredSpans.push({
+            roomId: rid,
+            slot,
+            inDate: spanStart,
+            outDate: addDaysToDateStr(prevDate, 1),
+          });
+        }
+      }
+    }
+
+    // Helper: true when every night of [inDate, outDate) was scanned successfully
+    const isSpanFullyScanned = (inDate, outDate) => {
+      if (!inDate || !outDate || outDate <= inDate) return false;
+      let d = inDate;
+      while (d < outDate) {
+        if (!scannedDates.has(d)) return false;
+        d = addDaysToDateStr(d, 1);
+      }
+      return true;
+    };
+
+    const claimedExistingIndexes = new Set();
+    const actions = [];
+    let created = 0;
+    let updated = 0;
+    let released = 0;
+    let skipped = 0;
+    const nowStr = formatVnDateTime(nowMs());
+
+    // Pass 1: exact matches (room_id, inDate, outDate)
+    const unmatchedSpans = [];
+    for (const span of desiredSpans) {
+      const existingMatch = existingBlockRows.find(
+        (r) =>
+          !claimedExistingIndexes.has(r._rowIndex) &&
+          String(r.room_id || '').trim() === span.roomId &&
+          normalizeDateOnly(r.check_in) === span.inDate &&
+          normalizeDateOnly(r.check_out) === span.outDate
+      );
+      if (existingMatch) {
+        claimedExistingIndexes.add(existingMatch._rowIndex);
+        skipped += 1;
+      } else {
+        unmatchedSpans.push(span);
+      }
+    }
+
+    // Pass 2: in-place checkout update for same (room_id, inDate) inside scannedDates
+    for (const span of unmatchedSpans) {
+      const sameStartMatch = existingBlockRows.find((r) => {
+        if (claimedExistingIndexes.has(r._rowIndex)) return false;
+        if (String(r.room_id || '').trim() !== span.roomId) return false;
+        if (normalizeDateOnly(r.check_in) !== span.inDate) return false;
+        return isSpanFullyScanned(normalizeDateOnly(r.check_in), normalizeDateOnly(r.check_out));
+      });
+      if (sameStartMatch) {
+        claimedExistingIndexes.add(sameStartMatch._rowIndex);
+        const nextCheckOut = `${span.outDate} 12:00:00`;
+        if (!dryRun) {
+          await updateBookingStatus(sameStartMatch.booking_id, {
+            check_out: nextCheckOut,
+          });
+        }
+        updated += 1;
+        actions.push({
+          action: 'update_block',
+          bookingId: sameStartMatch.booking_id,
+          roomId: span.roomId,
+          checkIn: span.inDate,
+          checkOut: span.outDate,
+        });
+        continue;
+      }
+
+      const compactDate = span.inDate.replace(/-/g, '');
+      let newId = `GH-BLOCK-${span.roomId}-${compactDate}-${span.slot}`;
+      let suffix = span.slot;
+      while (usedBookingIds.has(newId)) {
+        suffix += 1;
+        newId = `GH-BLOCK-${span.roomId}-${compactDate}-${suffix}`;
+      }
+      usedBookingIds.add(newId);
+
+      const record = {
+        booking_id: newId,
+        created_at: nowStr,
+        psid: '',
+        customer_name: 'Khóa phòng trên GoHost',
+        phone: '',
+        room_id: span.roomId,
+        unit_no: '',
+        check_in: `${span.inDate} 14:00:00`,
+        check_out: `${span.outDate} 12:00:00`,
+        guests: '1',
+        total_amount: '0',
+        deposit_amount: '0',
+        status: 'BLOCKED',
+        hold_expires_at: '',
+        note: '[GOHOST_MANUAL_BLOCK] Khóa phòng/bảo trì trên GoHost',
+        notes: '[GOHOST_MANUAL_BLOCK] Khóa phòng/bảo trì trên GoHost',
+      };
+
+      if (!dryRun) {
+        await appendExternalBookingRow(record);
+      }
+      created += 1;
+      actions.push({
+        action: 'create_block',
+        bookingId: newId,
+        roomId: span.roomId,
+        checkIn: span.inDate,
+        checkOut: span.outDate,
+      });
+    }
+
+    // Release active GH-BLOCK-* rows fully inside scannedDates that are no longer blocked on GoHost
+    for (const row of existingBlockRows) {
+      if (claimedExistingIndexes.has(row._rowIndex)) continue;
+      const rIn = normalizeDateOnly(row.check_in);
+      const rOut = normalizeDateOnly(row.check_out);
+      if (!isSpanFullyScanned(rIn, rOut)) continue;
+
+      const nextNote = appendNoteTag(row.note || row.notes || '', '[GOHOST_BLOCK_RELEASED]');
+      if (!dryRun) {
+        await updateBookingStatus(row.booking_id, {
+          status: 'CANCELLED',
+          note: nextNote,
+          notes: nextNote,
+        });
+      }
+      released += 1;
+      actions.push({
+        action: 'release_block',
+        bookingId: row.booking_id,
+        roomId: row.room_id,
+        checkIn: rIn,
+        checkOut: rOut,
+      });
+    }
+
+    return {
+      ok: true,
+      dryRun,
+      startDate: rangeStart,
+      endDate: rangeEnd,
+      apiCalls,
+      scannedNights: scannedDates.size,
+      failedNights: failedDates.size,
+      created,
+      updated,
+      released,
+      skipped,
+      actions,
+    };
+  });
 }
 
 export async function listGohostWebhooks() {
