@@ -62,7 +62,7 @@
   - Mùng 9 Tết: **14/02/2027** Dương lịch (Chủ Nhật)
   - Mùng 10 Tết (Vía Thần Tài): **15/02/2027** Dương lịch (Thứ Hai)
   - Rằm tháng Giêng (15/01 ÂL): **20/02/2027** Dương lịch (Thứ Bảy)
-- Phụ thu Tết Âm lịch trên bảng `PRICING_RULES`: **50%** từ **04/02/2027** (28 Tết) đến hết **11/02/2027** (Mùng 6 Tết).
+- Phụ thu Tết Âm lịch trên bảng `PRICING_RULES`: **50%** từ **04/02/2027** (28 Tết) đến hết **10/02/2027** (Mùng 5 Tết — 7 đêm). Từ đêm **11/02/2027** (Mùng 6 Tết) trở đi áp dụng giá thường, không phụ thu Tết.
 - **Quy tắc bắt buộc khi khách hỏi ngày quanh dịp Tết / tháng 1–2**: Nếu khách chưa ghi rõ lịch **Âm** hay lịch **Dương** (ví dụ `"9/2 tới 13/2"`, `"mùng 4 đến mùng 8"`, `"đặt phòng Tết 6-8/2"`), BẮT BUỘC hỏi lại 1 câu ngắn gọn để xác nhận rõ khách đang tính theo lịch Âm hay lịch Dương (kèm đối chiếu nhanh 2 lịch) trước khi chốt lịch hoặc báo phòng cuối cùng.
 
 # GIỌNG VĂN TƯ VẤN (HỌC TỪ HỘI THOẠI FANPAGE THẬT SODA HOUSE)

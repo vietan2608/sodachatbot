@@ -3092,11 +3092,11 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
         {
           rule_type: 'HOLIDAY',
           start_date: '2027-02-04',
-          end_date: '2027-02-11',
+          end_date: '2027-02-10',
           room_id: 'ALL',
           surcharge_type: 'PERCENT',
           value: '50',
-          note: 'Phụ thu Tết Âm lịch',
+          note: 'Phụ thu Tết Âm lịch (28 tháng Chạp - Mùng 5 Tết)',
         },
       ],
     });
@@ -3143,6 +3143,16 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.ok(avail.check_in_lunar.includes('Mùng 3 Tết'));
     assert.ok(avail.check_out_lunar.includes('Mùng 5 Tết'));
     assert.ok(avail.available_rooms[0].nightly_breakdown[0].lunar_date.includes('Mùng 3 Tết'));
+
+    // Verify Tết 50% surcharge stops after 2027-02-10 (Mùng 5 Tết), NOT on 2027-02-11 (Mùng 6 Tết)
+    const tetEdge = await toolCheckAvailability({
+      check_in: '2027-02-09 14:00',
+      check_out: '2027-02-12 12:00',
+      guests: 2,
+    });
+    const edgeRoom = tetEdge.available_rooms[0];
+    assert.deepEqual(edgeRoom.holiday_dates, ['2027-02-09', '2027-02-10']);
+    assert.equal(edgeRoom.nightly_breakdown.find((n) => n.date === '2027-02-11').dayType, 'weekday');
 
     // detectReplyViolations catches WRONG_LUNAR_SOLAR_MAPPING
     assert.ok(
