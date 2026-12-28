@@ -23,6 +23,7 @@ import {
   isInstagramRecipient,
   truncateText,
   fetchRecentThreadMessages,
+  fetchRecentThreadMessagesWithStatus,
 } from './messenger.js';
 import { sendTelegramMessage, sendTelegramPhoto } from './telegram.js';
 import {
@@ -41,6 +42,10 @@ import {
   isGalleryMediaItem,
   normalizeViText,
 } from '../utils/availability.js';
+import {
+  solarDateStrToLunar,
+  getTetLunarReferenceTable,
+} from '../utils/lunar.js';
 import { nowMs, nowDate } from '../utils/clock.js';
 import {
   setDepositConfirmHistoryRecorder,
@@ -116,6 +121,8 @@ async function fetchMedia(url) {
 
 export function clearConversationState() {
   conversationHistory.clear();
+  hydratedHistoryPsids.clear();
+  inMemoryPausedUntil.clear();
   pendingReceiptBookings.clear();
   recentReceiptAckAt.clear();
   recentCourtesyAckAt.clear();
@@ -123,8 +130,16 @@ export function clearConversationState() {
   clearPendingDepositConfirmations();
   for (const bucket of pendingDebounces.values()) {
     if (bucket.timer) clearTimeout(bucket.timer);
+    for (const r of bucket.resolvers || []) r(undefined);
   }
   pendingDebounces.clear();
+}
+
+export const HUMAN_ADMIN_PAUSE_MINUTES = 45;
+
+function getHumanAdminPauseMinutes() {
+  const envVal = Number(process.env.HUMAN_ADMIN_PAUSE_MINUTES);
+  return Number.isFinite(envVal) && envVal > 0 ? envVal : HUMAN_ADMIN_PAUSE_MINUTES;
 }
 
 const MAX_HISTORY_MESSAGES = 30;
@@ -133,6 +148,10 @@ const MEDIA_RESEND_COOLDOWN_MS = 2 * 60 * 60 * 1000;
 
 // Lưu lịch sử 30 tin nhắn gần nhất theo từng sender PSID (tự khôi phục từ Graph API nếu container restart)
 const conversationHistory = new Map();
+// Đánh dấu những PSID đã từng được nạp lịch sử 30 ngày từ Graph API (tránh bị echo 1 tin chặn mất hydration)
+const hydratedHistoryPsids = new Set();
+// Bộ đệm tạm dừng in-memory ngay lập tức khi nhân viên con người nhắn tin (0ms race window)
+const inMemoryPausedUntil = new Map();
 // Các booking đang chờ quản lý xác nhận biên lai (không bị auto-cleanup hủy)
 export const pendingReceiptBookings = new Set();
 // Ghi nhớ thời điểm vừa nhận ảnh biên lai để bỏ qua tin nhắn rời ("mình gửi nhé") tránh chào lại thừa
@@ -260,7 +279,8 @@ function loadKnowledgeBase() {
 }
 
 function getCurrentVnTimeString() {
-  return new Intl.DateTimeFormat('vi-VN', {
+  const currentMs = nowMs();
+  const base = new Intl.DateTimeFormat('vi-VN', {
     timeZone: 'Asia/Ho_Chi_Minh',
     weekday: 'long',
     year: 'numeric',
@@ -271,6 +291,8 @@ function getCurrentVnTimeString() {
     second: '2-digit',
     hour12: false,
   }).format(nowDate());
+  const lunar = solarDateStrToLunar(getVnDateParts(currentMs).dateStr);
+  return lunar ? `${base} (tức ${lunar.label})` : base;
 }
 
 const RECENT_HISTORY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -365,6 +387,7 @@ export function buildSystemInstruction(psid, customerBookingContext = null) {
   const persona = loadPersonaPrompt();
   const kb = loadKnowledgeBase();
   const vnNow = getCurrentVnTimeString();
+  const tetLunarTable = getTetLunarReferenceTable(nowMs());
 
   const bookingContextLines = [];
   if (customerBookingContext?.hasActiveOrRecentBooking && Array.isArray(customerBookingContext.bookings)) {
@@ -399,7 +422,12 @@ export function buildSystemInstruction(psid, customerBookingContext = null) {
     ...bookingContextLines,
     '',
     '# NGỮ CẢNH HỆ THỐNG HIỆN TẠI',
-    `- Thời gian hiện tại (Asia/Ho_Chi_Minh): ${vnNow}`,
+    '- Thời gian hiện tại (Asia/Ho_Chi_Minh): ' + vnNow,
+    ...(tetLunarTable ? ['', tetLunarTable, ''] : []),
+    '# QUY TẮC LỊCH ÂM — DƯƠNG LỊCH (BẮT BUỘC)',
+    '- BẮT BUỘC HỎI XÁC NHẬN ÂM LỊCH HAY DƯƠNG LỊCH: Khi khách hỏi phòng hoặc nêu ngày/tháng mà **chưa ghi rõ "âm lịch" hay "dương lịch"** và có khả năng gây nhầm lẫn giữa hai lịch (đặc biệt khi nhắc tới "Tết", "mùng...", "cuối năm", hoặc ngày rơi vào tháng 1–2 / giai đoạn giáp Tết – tháng Chạp – tháng Giêng như `"9/2 tới 13/2"`, `"mùng 4 đến mùng 8"`, `"đặt phòng Tết 6-8/2"`): **HỎI LẠI KHÁCH 1 CÂU NGẮN GỌN** để xác nhận rõ khách đang tính theo lịch Dương hay lịch Âm (kèm đối chiếu nhanh theo bảng Lịch Âm–Dương ở trên, ví dụ: *"Dạ mình cho em hỏi ngày 9/2 đến 13/2 là mình tính theo lịch Dương (tức mùng 4 đến mùng 8 Tết) hay lịch Âm ạ để em kiểm tra lịch chính xác cho nhà mình nha?"*) TRƯỚC khi chốt lịch hoặc báo phòng cuối cùng.',
+    '- Nếu khách đã nói rõ ("dương lịch", "âm lịch", "mùng X Tết âm") hoặc đã xác nhận ở lượt trước thì KHÔNG hỏi lại; tra đúng bảng đối chiếu trên để gọi `check_availability` theo ngày Dương lịch (`YYYY-MM-DD`) và ghi rõ cả 2 lịch chuẩn xác khi trả lời.',
+    '- TUYỆT ĐỐI KHÔNG tự đoán mò hoặc đánh đồng ngày Dương với ngày Âm (ví dụ với Tết Đinh Mùi 2027: `08/02/2027` là Mùng 3 Tết chứ KHÔNG phải Mùng 8 Tết; `09/02/2027` là Mùng 4 Tết chứ KHÔNG phải Mùng 9 Tết; `13/02/2027` là Mùng 8 Tết chứ KHÔNG phải 26 tháng Chạp; `05/02/2027` là 29 Tết / Đêm Giao thừa vì tháng Chạp thiếu không có 30 Tết; `06/02/2027` là Mùng 1 Tết).',
     `- Sender PSID của khách đang nhắn: ${psid}`,
     `- Kênh khách đang nhắn: ${isInstagramRecipient(psid) ? 'Instagram DM' : 'Facebook Messenger'}`,
     '- Khi gọi tool `create_booking_and_qr` hoặc `request_human_support`, luôn truyền đúng `psid` này.',
@@ -663,6 +691,10 @@ function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, gues
     const holidayDates = pricing.breakdown
       .filter((n) => n.dayType === 'holiday')
       .map((n) => n.date);
+    const enrichedBreakdown = pricing.breakdown.map((n) => {
+      const lunarInfo = solarDateStrToLunar(n.date);
+      return lunarInfo ? { ...n, lunar_date: lunarInfo.label } : n;
+    });
 
     availableRooms.push({
       room_id: room.room_id,
@@ -687,7 +719,7 @@ function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, gues
       display_nightly_price: `${formatVnd(weekdayPrice)}/đêm`,
       has_holiday_surcharge: holidayDates.length > 0,
       holiday_dates: holidayDates,
-      nightly_breakdown: pricing.breakdown,
+      nightly_breakdown: enrichedBreakdown,
       base_room_total: pricing.baseRoomTotal,
       early_check_in_surcharge: pricing.earlyCheckInSurcharge,
       late_check_out_surcharge: pricing.lateCheckOutSurcharge,
@@ -1126,9 +1158,14 @@ export async function toolCheckAvailability({
     roomQuery: room_id,
   });
 
+  const checkInLunarLabel = solarDateStrToLunar(check_in)?.label || '';
+  const checkOutLunarLabel = solarDateStrToLunar(check_out)?.label || '';
+
   return {
     check_in,
     check_out,
+    ...(checkInLunarLabel ? { check_in_lunar: checkInLunarLabel } : {}),
+    ...(checkOutLunarLabel ? { check_out_lunar: checkOutLunarLabel } : {}),
     guests: guestCount,
     rooms_needed: roomsNeeded,
     available_count: availableRooms.length,
@@ -1999,7 +2036,67 @@ async function executeFunctionCall(call, psid, { userText = '' } = {}) {
 // BOT PAUSE CHECK & RECEIPT FORWARDING
 // ============================================================================
 
+export function isBotPausedInMemory(psid, currentNowMs = nowMs()) {
+  const key = String(psid || '').trim();
+  if (!key) return false;
+  const untilMs = inMemoryPausedUntil.get(key);
+  if (!untilMs) return false;
+  if (currentNowMs < untilMs) return true;
+  inMemoryPausedUntil.delete(key);
+  return false;
+}
+
+export function clearInMemoryBotPause(psid) {
+  const key = String(psid || '').trim();
+  if (key) inMemoryPausedUntil.delete(key);
+}
+
+export function cancelPendingDebounceForPsid(psid) {
+  const key = String(psid || '').trim();
+  const bucket = pendingDebounces.get(key);
+  if (!bucket) return false;
+  if (bucket.timer) clearTimeout(bucket.timer);
+  pendingDebounces.delete(key);
+  for (const r of bucket.resolvers || []) r(undefined);
+  return true;
+}
+
+/**
+ * Immediately pause the bot for a customer when a human Page admin participates
+ * in the conversation (default: 45 minutes). Sets an in-memory guard synchronously
+ * to eliminate race windows with debounced/in-flight Gemini turns, cancels any
+ * pending debounce, records the admin echo into history, and persists to Sheets.
+ */
+export async function pauseBotForHumanAdmin(
+  psid,
+  { text = '', hasAttachments = false, pauseMinutes = getHumanAdminPauseMinutes() } = {}
+) {
+  const key = String(psid || '').trim();
+  if (!key) return null;
+  const mins = Number(pauseMinutes) > 0 ? Number(pauseMinutes) : HUMAN_ADMIN_PAUSE_MINUTES;
+  const pausedUntilMs = nowMs() + mins * 60 * 1000;
+
+  // 1. Synchronous in-memory lock + cancel queued debounce first (0ms race window)
+  inMemoryPausedUntil.set(key, pausedUntilMs);
+  cancelPendingDebounceForPsid(key);
+
+  // 2. Keep admin context in conversation history so bot knows what staff promised after resume
+  const cleanText = String(text || '').trim();
+  recordPageAdminEchoMessage(
+    key,
+    cleanText || (hasAttachments ? '[Nhân viên lễ tân Page gửi hình ảnh/video]' : '')
+  );
+
+  // 3. Persist bot_paused_until to Google Sheets so pause survives Cloud Run restarts
+  await setCustomerBotPaused(key, mins).catch((err) => {
+    console.warn(`[AI] Failed persisting human admin pause for ${key}:`, err.message);
+  });
+
+  return { psid: key, pauseMinutes: mins, pausedUntilMs };
+}
+
 export async function isBotPausedForCustomer(psid) {
+  if (isBotPausedInMemory(psid)) return true;
   try {
     const customer = await getCustomerByPsid(psid);
     if (!customer?.bot_paused_until) return false;
@@ -2370,8 +2467,8 @@ export function recordPageAdminEchoMessage(psid, text) {
 }
 
 /**
- * Hydrate in-memory conversationHistory from Meta Conversations API when empty
- * (e.g. after a Cloud Run container cold start / restart / deploy).
+ * Hydrate in-memory conversationHistory from Meta Conversations API once per container
+ * lifecycle per PSID (even if a human admin echo already added 1 entry beforehand).
  */
 export async function ensureConversationHistoryHydrated(
   psid,
@@ -2379,17 +2476,26 @@ export async function ensureConversationHistoryHydrated(
 ) {
   const key = String(psid || '').trim();
   if (!key) return;
-  const existing = conversationHistory.get(key) || [];
-  if (existing.length > 0) return;
+  if (hydratedHistoryPsids.has(key)) return;
 
-  const recent = await fetchRecentThreadMessages(key, {
-    limit: 24,
-    maxAgeMs: RECENT_HISTORY_MAX_AGE_MS,
-  }).catch((err) => {
+  let fetchOk = false;
+  let recent = [];
+  try {
+    const res = await fetchRecentThreadMessagesWithStatus(key, {
+      limit: 50,
+      maxAgeMs: RECENT_HISTORY_MAX_AGE_MS,
+    });
+    fetchOk = Boolean(res?.ok);
+    recent = Array.isArray(res?.messages) ? res.messages : [];
+  } catch (err) {
     console.warn(`[AI] History hydration failed for ${key}:`, err.message);
-    return [];
-  });
-  if (!Array.isArray(recent) || recent.length === 0) return;
+    return;
+  }
+
+  if (fetchOk) {
+    hydratedHistoryPsids.add(key);
+  }
+  if (recent.length === 0) return;
 
   const excludedSet = new Set((excludeMids || []).map((m) => String(m || '').trim()).filter(Boolean));
   let filtered = recent.filter((m) => !m.mid || !excludedSet.has(m.mid));
@@ -2409,12 +2515,31 @@ export async function ensureConversationHistoryHydrated(
 
   if (filtered.length === 0) return;
 
-  const entries = filtered.map((m) => ({
+  const fetchedEntries = filtered.map((m) => ({
     role: m.role,
     parts: [{ text: m.text }],
   }));
+
+  // Preserve any in-memory entries recorded BEFORE hydration finished (e.g. a fresh admin echo)
+  const existing = conversationHistory.get(key) || [];
+  const recentFetchedTexts = new Set(
+    filtered.slice(-8).map((m) => m.text.trim())
+  );
+  const tailToKeep = existing.filter((entry) => {
+    const rawTxt = (entry.parts || [])
+      .map((p) => String(p.text || ''))
+      .join('\n')
+      .trim();
+    if (rawTxt === '[Bắt đầu phiên hỗ trợ khách hàng]') return false;
+    const txt = rawTxt
+      .replace(/^\[Nhân viên lễ tân Page nhắn\]:\s*/i, '')
+      .trim();
+    if (!txt) return true;
+    return !recentFetchedTexts.has(txt);
+  });
+
   hydrateSentMediaFromMessages(key, filtered);
-  conversationHistory.set(key, normalizeGeminiHistory(entries));
+  conversationHistory.set(key, normalizeGeminiHistory([...fetchedEntries, ...tailToKeep]));
   console.log(`[AI] Hydrated ${filtered.length} recent thread messages for PSID ${key}`);
 }
 
@@ -2569,6 +2694,31 @@ export function detectReplyViolations(
       detail:
         'Tư vấn sai vị trí tầng của phòng! Thông tin đúng: Phòng Double Lớn nằm ở tầng trên cùng; Phòng Double Nhỏ nằm ở tầng thấp; Phòng Luxury nằm ở tầng dưới cùng; Phòng Tiêu Chuẩn và Phòng View Đồi có ở nhiều tầng khác nhau.',
     });
+  }
+
+  // 2c3. Wrong Lunar ↔ Solar mapping (e.g. "mùng 8 Tết (8/2)" or "26 tháng Chạp (13/2)")
+  const vnNowParts = getVnDateParts(nowMs());
+  const defaultTetYear = vnNowParts.month >= 4 ? vnNowParts.year + 1 : vnNowParts.year;
+  const lunarSolarPairRe =
+    /(?:mùng\s*(\d{1,2})\s*tết|(\d{2})\s*(?:tháng\s*chạp|tết))\s*\(\s*(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?(?:\s*dương(?:\s*lịch)?)?\s*\)/gi;
+  let lsMatch;
+  while ((lsMatch = lunarSolarPairRe.exec(reply)) !== null) {
+    const claimedDay = Number(lsMatch[1] || lsMatch[2]);
+    const claimedIsTetMonth1 = Boolean(lsMatch[1]);
+    const solarDay = Number(lsMatch[3]);
+    const solarMonth = Number(lsMatch[4]);
+    const solarYear = lsMatch[5] ? Number(lsMatch[5]) : defaultTetYear;
+    const isoDate = `${solarYear}-${String(solarMonth).padStart(2, '0')}-${String(solarDay).padStart(2, '0')}`;
+    const actualLunar = solarDateStrToLunar(isoDate);
+    if (!actualLunar) continue;
+    const expectedMonth = claimedIsTetMonth1 ? 1 : 12;
+    if (actualLunar.isLeap || actualLunar.month !== expectedMonth || actualLunar.day !== claimedDay) {
+      violations.push({
+        code: 'WRONG_LUNAR_SOLAR_MAPPING',
+        detail: `Đối chiếu sai lịch Âm–Dương: "${lsMatch[0]}" là SAI! Ngày ${String(solarDay).padStart(2, '0')}/${String(solarMonth).padStart(2, '0')}/${solarYear} Dương lịch thực tế là ${actualLunar.label}. Hãy sửa lại đúng theo bảng Lịch Âm–Dương.`,
+      });
+      break;
+    }
   }
 
   // 2d. Repeated follow-up question or robotic filler compared to recent model turns
@@ -2883,6 +3033,10 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
       }
 
       if (response.functionCalls && response.functionCalls.length > 0) {
+        if (isBotPausedInMemory(psid)) {
+          console.log(`[AI] Human admin took over mid-turn for PSID ${psid}, aborting tool execution.`);
+          return;
+        }
         const functionResponseParts = [];
         for (const call of response.functionCalls) {
           let toolResult;
@@ -2912,6 +3066,10 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
     }
 
     if (finalReplyText) {
+      if (isBotPausedInMemory(psid)) {
+        console.log(`[AI] Human admin took over before send for PSID ${psid}, suppressing reply.`);
+        return;
+      }
       const recentUserContext = (conversationHistory.get(psid) || [])
         .filter((e) => e.role === 'user')
         .slice(-6)
@@ -2923,6 +3081,11 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
         systemInstruction,
       });
       const replyToSend = polished.text || finalReplyText;
+
+      if (isBotPausedInMemory(psid)) {
+        console.log(`[AI] Human admin took over during polish for PSID ${psid}, suppressing reply.`);
+        return;
+      }
 
       appendHistory(psid, {
         role: 'model',

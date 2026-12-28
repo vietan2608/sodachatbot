@@ -9,6 +9,9 @@ import {
   fetchQuotedMessageText,
   isPageSystemNoiseMessage,
   wasMessageSentByBot,
+  recordKnownFbPageId,
+  isRecentBotOutgoingEcho,
+  isOwnAppEcho,
 } from './services/messenger.js';
 import {
   handleCallbackQuery,
@@ -30,6 +33,9 @@ import {
   handleIncomingCustomerMessage,
   pendingReceiptBookings,
   recordPageAdminEchoMessage,
+  pauseBotForHumanAdmin,
+  clearInMemoryBotPause,
+  HUMAN_ADMIN_PAUSE_MINUTES,
 } from './services/ai.js';
 import { getVnDateParts, parseVnDateTime, parseVndAmount } from './utils/availability.js';
 import { nowMs, nowDate } from './utils/clock.js';
@@ -415,6 +421,7 @@ async function handleTelegramCommand(message) {
       await sendTelegramMessage(chatId, 'Cú pháp: <code>/resume &lt;psid&gt;</code>');
       return;
     }
+    clearInMemoryBotPause(arg);
     await resumeCustomerBot(arg);
     await sendTelegramMessage(
       chatId,
@@ -1178,24 +1185,43 @@ async function processMessengerWebhook(body) {
   const entries = Array.isArray(body?.entry) ? body.entry : [];
   for (const entry of entries) {
     const entryId = String(entry?.id || '').trim();
+    if (!isInstagram && entryId) {
+      recordKnownFbPageId(entryId);
+    }
     const events = Array.isArray(entry.messaging) ? entry.messaging : [];
     for (const event of events) {
       if (event.message?.is_echo) {
-        if (!isInstagram && event.recipient?.id && event.message?.text) {
-          const echoMid = String(event.message.mid || '').trim();
-          const echoText = String(event.message.text || '').trim();
-          if (
-            echoText &&
-            !wasMessageSentByBot(echoMid) &&
-            !isPageSystemNoiseMessage(echoText)
-          ) {
-            const echoKey = echoMid ? `echo:${echoMid}` : '';
-            if (!echoKey || !processedMessageMids.has(echoKey)) {
-              if (echoKey) markMessageMidProcessed(echoKey);
-              recordPageAdminEchoMessage(String(event.recipient.id), echoText);
-              console.log(`[Webhook] Recorded human Page echo for PSID ${event.recipient.id}`);
-            }
-          }
+        const rawRecipientId = String(event.recipient?.id || '').trim();
+        if (!rawRecipientId) continue;
+        const psid = isInstagram ? `ig:${rawRecipientId}` : rawRecipientId;
+        const echoMid = String(event.message.mid || '').trim();
+        const echoText = String(event.message.text || '').trim();
+        const hasAttachments =
+          Array.isArray(event.message.attachments) && event.message.attachments.length > 0;
+        if (!echoText && !hasAttachments) continue;
+
+        if (wasMessageSentByBot(echoMid)) continue;
+        if (isOwnAppEcho(event.message)) continue;
+        if (
+          isRecentBotOutgoingEcho(psid, {
+            text: echoText,
+            hasAttachment: hasAttachments,
+          })
+        ) {
+          continue;
+        }
+        if (!hasAttachments && isPageSystemNoiseMessage(echoText)) continue;
+
+        const echoKey = echoMid ? `echo:${echoMid}` : '';
+        if (!echoKey || !processedMessageMids.has(echoKey)) {
+          if (echoKey) markMessageMidProcessed(echoKey);
+          await pauseBotForHumanAdmin(psid, {
+            text: echoText,
+            hasAttachments,
+          });
+          console.log(
+            `[Webhook] Human admin replied to ${psid} — paused bot for ${HUMAN_ADMIN_PAUSE_MINUTES} minutes`
+          );
         }
         continue;
       }

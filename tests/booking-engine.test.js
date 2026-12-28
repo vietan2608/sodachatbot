@@ -35,6 +35,9 @@ import {
   markCourtesyAckSent,
   getRecentCustomerBookingContext,
   buildSystemInstruction,
+  recordPageAdminEchoMessage,
+  isBotPausedForCustomer,
+  HUMAN_ADMIN_PAUSE_MINUTES,
 } from '../src/services/ai.js';
 import {
   setMessengerHistoryFetcher,
@@ -46,7 +49,13 @@ import {
   computeTypingDelayMs,
   sendNaturalMessengerReply,
   setTypingSimulationEnabled,
+  recordBotOutgoingSend,
+  clearKnownFbPageId,
 } from '../src/services/messenger.js';
+import {
+  solarDateStrToLunar,
+  convertLunar2Solar,
+} from '../src/utils/lunar.js';
 import { advanceMockTime } from '../src/utils/clock.js';
 import { createBookingWithLock } from '../src/services/sheets.js';
 import { runHoldCleanupOnce } from '../src/jobs/cleanup.js';
@@ -1721,6 +1730,10 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       assert.ok(modelTexts.includes('[Nhân viên lễ tân Page nhắn]: Dạ em chôt mình ngày 26-28 nhen'));
       assert.ok(!modelTexts.includes('Tin của chính bot'));
       assert.ok(!modelTexts.includes('đã chỉ định'));
+      // Human admin echo pauses the bot for 45 minutes; advance past pause window to test reply_to quote
+      assert.equal(await isBotPausedForCustomer(psid), true);
+      advanceMockTime(46 * 60 * 1000);
+      assert.equal(await isBotPausedForCustomer(psid), false);
 
       // 3. reply_to.mid quoted message is fetched and prepended to the customer turn
       await processMessengerWebhook({
@@ -2998,5 +3011,320 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
       ).length,
       0
     );
+  });
+
+  it('TC50: history hydration runs even after an admin echo, fetches >= 50 msgs, and strips leaked tool-call syntax', async () => {
+    useSandbox();
+    clearConversationState();
+    clearKnownFbPageId();
+    resetMessengerHistoryFetcher();
+
+    const psid = 'psid-hydrate-after-echo';
+    const baseMs = parseVnDateTime('2026-12-28 14:00:00');
+    let requestedLimit = 0;
+
+    setMessengerHistoryFetcher(async ({ type, limit }) => {
+      if (type !== 'thread') return null;
+      requestedLimit = limit;
+      return {
+        ownerId: 'PAGE_1',
+        messages: [
+          {
+            id: 'm_old_1',
+            from: { id: psid },
+            message: 'Em muốn hỏi phòng Tết cho 2 người lớn 2 bé',
+            created_time: baseMs - 3 * 24 * 60 * 60 * 1000,
+          },
+          {
+            id: 'm_old_2',
+            from: { id: 'PAGE_1' },
+            message: 'Dạ bên em còn Phòng View Đồi với Phòng Luxury nha anh.',
+            created_time: baseMs - 3 * 24 * 60 * 60 * 1000 + 5000,
+          },
+          {
+            id: 'm_media_empty_1',
+            from: { id: 'PAGE_1' },
+            message: '',
+            created_time: baseMs - 10000,
+          },
+          {
+            id: 'm_echo_latest',
+            from: { id: 'PAGE_1' },
+            message: 'dạ video phòng 4 người đây ạ',
+            created_time: baseMs - 2000,
+          },
+        ],
+      };
+    });
+
+    try {
+      // Simulate cold start where human admin echo arrives BEFORE customer message triggers hydration
+      recordPageAdminEchoMessage(psid, 'dạ video phòng 4 người đây ạ');
+      assert.ok(getConversationHistorySnapshot(psid).some((e) => e.role === 'model' && e.parts[0].text.includes('dạ video phòng 4 người đây ạ')));
+
+      await ensureConversationHistoryHydrated(psid, { incomingText: 'Phòng này bao nhiêu vậy ạ' });
+
+      assert.ok(requestedLimit >= 50, `Expected fetch limit >= 50, got ${requestedLimit}`);
+      const history = getConversationHistorySnapshot(psid);
+      const joined = history
+        .map((h) => h.parts.map((p) => p.text || '').join(' '))
+        .join('\n');
+      assert.ok(joined.includes('Em muốn hỏi phòng Tết cho 2 người lớn 2 bé'));
+      assert.ok(joined.includes('Phòng View Đồi với Phòng Luxury'));
+      assert.ok(!joined.includes('[Bắt đầu phiên hỗ trợ khách hàng]'), 'Synthetic placeholder must not dangle after hydration');
+      // Admin echo should NOT be duplicated after merging
+      const echoOccurrences = (joined.match(/dạ video phòng 4 người đây ạ/g) || []).length;
+      assert.equal(echoOccurrences, 1);
+
+      // Verify leaked Gemini tool-call syntax is stripped before sending to Messenger
+      const dirty = '><call:default_api:check_availability{check_in:2027-02-13 14:00,guests:6}\nDạ em chào anh ạ';
+      assert.equal(sanitizeMessengerText(dirty), 'Dạ em chào anh ạ');
+    } finally {
+      resetMessengerHistoryFetcher();
+    }
+  });
+
+  it('TC51: Vietnamese Lunar calendar (UTC+7) accuracy, prompt rules, and wrong-mapping guardrail', async () => {
+    useSandbox({
+      pricingRules: [
+        ...DEFAULT_PRICING_RULES,
+        {
+          rule_type: 'HOLIDAY',
+          start_date: '2027-02-04',
+          end_date: '2027-02-11',
+          room_id: 'ALL',
+          surcharge_type: 'PERCENT',
+          value: '50',
+          note: 'Phụ thu Tết Âm lịch',
+        },
+      ],
+    });
+
+    const cases = [
+      ['2026-12-28', 20, 11, 2026, false],
+      ['2027-01-01', 24, 11, 2026, false],
+      ['2027-01-08', 1, 12, 2026, false],
+      ['2027-01-30', 23, 12, 2026, false],
+      ['2027-02-02', 26, 12, 2026, false],
+      ['2027-02-04', 28, 12, 2026, false],
+      ['2027-02-05', 29, 12, 2026, true],
+      ['2027-02-06', 1, 1, 2027, false],
+      ['2027-02-08', 3, 1, 2027, false],
+      ['2027-02-09', 4, 1, 2027, false],
+      ['2027-02-11', 6, 1, 2027, false],
+      ['2027-02-13', 8, 1, 2027, false],
+      ['2027-02-15', 10, 1, 2027, false],
+      ['2027-02-20', 15, 1, 2027, false],
+      ['2027-04-16', 10, 3, 2027, false],
+    ];
+    for (const [iso, d, m, y, isEve] of cases) {
+      const lunar = solarDateStrToLunar(iso);
+      assert.equal(lunar.day, d, `${iso} lunar day`);
+      assert.equal(lunar.month, m, `${iso} lunar month`);
+      assert.equal(lunar.year, y, `${iso} lunar year`);
+      assert.equal(lunar.isTetEve, isEve, `${iso} isTetEve`);
+    }
+    assert.equal(convertLunar2Solar(1, 1, 2027).dateStr, '2027-02-06');
+    assert.equal(convertLunar2Solar(29, 12, 2026).dateStr, '2027-02-05');
+
+    // System instruction must include lunar reference table & Lunar/Solar clarification rule
+    const sys = buildSystemInstruction('psid-lunar-test');
+    assert.ok(sys.includes('BẢNG ĐỐI CHIẾU LỊCH ÂM'));
+    assert.ok(sys.includes('06/02/2027'));
+    assert.ok(sys.includes('HỎI XÁC NHẬN ÂM LỊCH HAY DƯƠNG LỊCH'));
+
+    // check_availability attaches lunar_date to nightly_breakdown
+    const avail = await toolCheckAvailability({
+      check_in: '2027-02-08 14:00',
+      check_out: '2027-02-10 12:00',
+      guests: 2,
+    });
+    assert.ok(avail.check_in_lunar.includes('Mùng 3 Tết'));
+    assert.ok(avail.check_out_lunar.includes('Mùng 5 Tết'));
+    assert.ok(avail.available_rooms[0].nightly_breakdown[0].lunar_date.includes('Mùng 3 Tết'));
+
+    // detectReplyViolations catches WRONG_LUNAR_SOLAR_MAPPING
+    assert.ok(
+      detectReplyViolations(
+        '8/2 còn không?',
+        'Dạ ngày mùng 8 Tết (8/2) bên em kín phòng rồi ạ.'
+      ).some((v) => v.code === 'WRONG_LUNAR_SOLAR_MAPPING')
+    );
+    assert.ok(
+      detectReplyViolations(
+        '13/2 còn không?',
+        'Dạ đêm 26 tháng Chạp (13/2 dương lịch) còn phòng ạ.'
+      ).some((v) => v.code === 'WRONG_LUNAR_SOLAR_MAPPING')
+    );
+    assert.equal(
+      detectReplyViolations(
+        '9/2 đến 13/2 còn không?',
+        'Dạ mình cho em hỏi ngày 9/2 đến 13/2 là lịch Dương (tức mùng 4 Tết (9/2) đến mùng 8 Tết (13/2)) hay lịch Âm ạ?'
+      ).filter((v) => v.code === 'WRONG_LUNAR_SOLAR_MAPPING').length,
+      0
+    );
+  });
+
+  it('TC52: human admin echo pauses bot for 45 minutes (FB & IG, text & attachment, debounce cancel, bot-echo safe)', async () => {
+    const sb = useSandbox();
+    clearConversationState();
+    clearProcessedMessageMidsCache();
+    clearBotSentMessageIds();
+
+    assert.equal(HUMAN_ADMIN_PAUSE_MINUTES, 45);
+    const fbPsid = 'fb-human-takeover';
+    const igRawId = '17840000012345';
+    const igPsid = `ig:${igRawId}`;
+
+    // 1. Bot's own message echo (tracked by mid) and Meta system noise must NOT pause the bot
+    markBotSentMessageId('m_bot_own_1');
+    await processMessengerWebhook({
+      object: 'page',
+      entry: [
+        {
+          id: 'PAGE_SODA',
+          messaging: [
+            {
+              recipient: { id: fbPsid },
+              message: { is_echo: true, mid: 'm_bot_own_1', text: 'Dạ phòng còn trống ạ' },
+            },
+            {
+              recipient: { id: fbPsid },
+              message: {
+                is_echo: true,
+                mid: 'm_meta_noise_1',
+                text: 'Cảm ơn bạn đã liên hệ Soda House, Chúng tôi sẽ trả lời bạn sớm nhất.',
+              },
+            },
+            {
+              recipient: { id: fbPsid },
+              message: {
+                is_echo: true,
+                mid: 'm_meta_noise_2',
+                text: 'Đã thêm nhãn tự động: Đã đặt giai đoạn của khách hàng tiềm năng thành Tiếp nhận.',
+              },
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(await isBotPausedForCustomer(fbPsid), false);
+
+    // 2. Outgoing send recorded before mid returns (race condition) must NOT pause the bot
+    recordBotOutgoingSend(fbPsid, { text: 'Dạ em gửi thông tin ạ' });
+    await processMessengerWebhook({
+      object: 'page',
+      entry: [
+        {
+          id: 'PAGE_SODA',
+          messaging: [
+            {
+              recipient: { id: fbPsid },
+              message: { is_echo: true, mid: 'm_bot_race_1', text: 'Dạ em gửi thông tin ạ' },
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(await isBotPausedForCustomer(fbPsid), false);
+
+    // 3. Queue a customer debounce message, then human admin replies -> debounce cancelled & paused 45m
+    setMessageDebounceMs(2000);
+    setMaxMessageDebounceMs(5000);
+    let queuedResolved = false;
+    const queuedPromise = handleIncomingCustomerMessage({
+      psid: fbPsid,
+      text: 'Cho em hỏi giá phòng',
+    }).then(() => {
+      queuedResolved = true;
+    });
+
+    await processMessengerWebhook({
+      object: 'page',
+      entry: [
+        {
+          id: 'PAGE_SODA',
+          messaging: [
+            {
+              recipient: { id: fbPsid },
+              message: { is_echo: true, mid: 'm_human_1', text: 'dạ để em kiểm tra lịch giúp anh nha' },
+            },
+          ],
+        },
+      ],
+    });
+    await queuedPromise;
+    assert.equal(queuedResolved, true);
+    assert.equal(sb.getMessengerTexts(fbPsid).length, 0);
+    assert.equal(await isBotPausedForCustomer(fbPsid), true);
+
+    const customerRow = sb.getTabObjects('CUSTOMERS').find((c) => String(c.psid) === fbPsid);
+    assert.ok(customerRow?.bot_paused_until, 'CUSTOMERS.bot_paused_until should be written');
+    const pausedMs = parseVnDateTime(customerRow.bot_paused_until);
+    const diffMinutes = Math.round((pausedMs - parseVnDateTime(DEFAULT_NOW_VN)) / 60000);
+    assert.equal(diffMinutes, 45);
+
+    // 4. Customer message while paused sends 0 replies
+    await handleIncomingCustomerMessage({
+      psid: fbPsid,
+      text: 'Alo shop ơi',
+      immediate: true,
+    });
+    assert.equal(sb.getMessengerTexts(fbPsid).length, 0);
+
+    // 5. Attachment-only human admin echo on FB pauses bot 45 minutes
+    const fbAttachPsid = 'fb-human-attach';
+    await processMessengerWebhook({
+      object: 'page',
+      entry: [
+        {
+          id: 'PAGE_SODA',
+          messaging: [
+            {
+              recipient: { id: fbAttachPsid },
+              message: {
+                is_echo: true,
+                mid: 'm_human_vid',
+                attachments: [{ type: 'video', payload: { url: 'https://video.fbcdn.net/v.mp4' } }],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(await isBotPausedForCustomer(fbAttachPsid), true);
+
+    // 6. Instagram human admin echo pauses bot 45 minutes
+    await processMessengerWebhook({
+      object: 'instagram',
+      entry: [
+        {
+          id: '17841444851604259',
+          messaging: [
+            {
+              recipient: { id: igRawId },
+              message: { is_echo: true, mid: 'm_ig_human_1', text: 'Chào bạn nha' },
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(await isBotPausedForCustomer(igPsid), true);
+
+    // 7. Telegram /resume clears BOTH in-memory and Sheets pause immediately
+    await processTelegramUpdate({
+      message: {
+        chat: { id: '-5307366345' },
+        text: `/resume ${fbAttachPsid}`,
+      },
+    });
+    assert.equal(await isBotPausedForCustomer(fbAttachPsid), false);
+
+    // 8. After 46 minutes, pause expires automatically
+    advanceMockTime(46 * 60 * 1000);
+    assert.equal(await isBotPausedForCustomer(fbPsid), false);
+    assert.equal(await isBotPausedForCustomer(igPsid), false);
+
+    resetMessageDebounceMs();
   });
 });

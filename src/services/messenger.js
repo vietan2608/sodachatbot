@@ -4,22 +4,105 @@ const GRAPH_API_VERSION = 'v27.0';
 const GRAPH_API_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
 const DEFAULT_IG_USER_ID = '17841444851604259';
 const MAX_BOT_SENT_MIDS = 5000;
+const BOT_OUTGOING_ECHO_TTL_MS = 12_000;
 
 let messengerTransport = null;
 let messengerHistoryFetcher = null;
 let typingSimulationEnabled = true;
+let knownFbPageId = '';
 const botSentMessageIds = new Set();
+const recentBotOutgoingSends = new Map();
+
+export function recordKnownFbPageId(pageId) {
+  const clean = String(pageId || '').trim();
+  if (clean && !clean.startsWith('ig:')) {
+    knownFbPageId = clean;
+  }
+}
+
+export function clearKnownFbPageId() {
+  knownFbPageId = '';
+}
+
+function pruneRecentBotOutgoingSends(now = nowMs()) {
+  for (const [key, list] of recentBotOutgoingSends.entries()) {
+    const alive = list.filter((item) => now - item.atMs <= BOT_OUTGOING_ECHO_TTL_MS);
+    if (alive.length === 0) {
+      recentBotOutgoingSends.delete(key);
+    } else if (alive.length !== list.length) {
+      recentBotOutgoingSends.set(key, alive);
+    }
+  }
+}
+
+/**
+ * Record an outgoing bot message before the Send API returns, closing the race window
+ * where Meta delivers the `is_echo` webhook before the HTTP response provides `message_id`.
+ */
+export function recordBotOutgoingSend(psid, { text = '', hasAttachment = false } = {}) {
+  const key = String(psid || '').trim();
+  if (!key) return;
+  const now = nowMs();
+  pruneRecentBotOutgoingSends(now);
+  const normText = sanitizeMessengerText(text).replace(/\s+/g, ' ').trim();
+  if (!normText && !hasAttachment) return;
+  const list = recentBotOutgoingSends.get(key) || [];
+  list.push({
+    text: normText,
+    hasAttachment: Boolean(hasAttachment),
+    atMs: now,
+  });
+  recentBotOutgoingSends.set(key, list.slice(-40));
+}
+
+export function isRecentBotOutgoingEcho(psid, { text = '', hasAttachment = false } = {}) {
+  const key = String(psid || '').trim();
+  if (!key) return false;
+  const now = nowMs();
+  pruneRecentBotOutgoingSends(now);
+  const list = recentBotOutgoingSends.get(key);
+  if (!list || list.length === 0) return false;
+
+  const normText = sanitizeMessengerText(text).replace(/\s+/g, ' ').trim();
+  const idx = list.findIndex((item) => {
+    if (normText && item.text) {
+      return item.text === normText;
+    }
+    if (!normText && hasAttachment && item.hasAttachment) {
+      return true;
+    }
+    return false;
+  });
+
+  if (idx === -1) return false;
+  list.splice(idx, 1);
+  if (list.length === 0) recentBotOutgoingSends.delete(key);
+  return true;
+}
+
+export function clearBotOutgoingSends() {
+  recentBotOutgoingSends.clear();
+}
+
+export function isOwnAppEcho(message) {
+  const configuredAppId = String(process.env.FB_APP_ID || '').trim();
+  if (!configuredAppId) return false;
+  const msgAppId = String(message?.app_id || '').trim();
+  return Boolean(msgAppId) && msgAppId === configuredAppId;
+}
 
 export function setTypingSimulationEnabled(enabled) {
   typingSimulationEnabled = Boolean(enabled);
 }
 
 /**
- * Strip accidental Markdown tokens so Facebook Messenger always displays clean natural text.
+ * Strip accidental Markdown tokens and leaked tool-call syntax so Facebook Messenger
+ * always displays clean natural text.
  */
 export function sanitizeMessengerText(text) {
   return String(text ?? '')
     .replace(/\r\n/g, '\n')
+    .replace(/>?<call:[^>}\n]*\}?/gi, '')
     .replace(/\|\|\s*SPLIT\s*(?:\|\|)?/gi, '\n\n')
     .replace(/```/g, '')
     .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
@@ -90,6 +173,7 @@ export function wasMessageSentByBot(mid) {
 
 export function clearBotSentMessageIds() {
   botSentMessageIds.clear();
+  recentBotOutgoingSends.clear();
 }
 
 /**
@@ -160,6 +244,15 @@ export function truncateText(text, maxLen = 80) {
 }
 
 async function callSendApi(payload, { channel = 'facebook' } = {}) {
+  const recipientId = String(payload?.recipient?.id || '').trim();
+  if (recipientId && payload?.message) {
+    const psidKey = channel === 'instagram' ? `ig:${recipientId}` : recipientId;
+    recordBotOutgoingSend(psidKey, {
+      text: payload.message.text || '',
+      hasAttachment: Boolean(payload.message.attachment),
+    });
+  }
+
   if (messengerTransport) {
     const res =
       channel === 'instagram'
@@ -249,14 +342,14 @@ export async function fetchQuotedMessageText(mid, { channel = 'facebook' } = {})
 /**
  * Fetch recent messages from the Meta Conversations API to re-hydrate AI memory
  * after a Cloud Run container restart / cold start.
- * Returns messages sorted oldest -> newest within maxAgeMs (default 30 days).
+ * Returns { ok, messages } where messages are sorted oldest -> newest within maxAgeMs (default 30 days).
  */
-export async function fetchRecentThreadMessages(
+export async function fetchRecentThreadMessagesWithStatus(
   psid,
-  { limit = 24, maxAgeMs = 30 * 24 * 60 * 60 * 1000 } = {}
+  { limit = 50, maxAgeMs = 30 * 24 * 60 * 60 * 1000 } = {}
 ) {
   const { channel, id } = parseRecipient(psid);
-  if (!id) return [];
+  if (!id) return { ok: true, messages: [] };
 
   let rawMessages = [];
   let ownerId = '';
@@ -270,18 +363,35 @@ export async function fetchRecentThreadMessages(
       ownerId = String(fetched.ownerId || '').trim();
     }
   } else {
-    if (messengerTransport) return [];
+    if (messengerTransport) return { ok: false, messages: [] };
     const token =
       channel === 'instagram'
         ? process.env.IG_ACCESS_TOKEN || process.env.FB_PAGE_ACCESS_TOKEN
         : process.env.FB_PAGE_ACCESS_TOKEN;
-    if (!token) return [];
+    if (!token) return { ok: false, messages: [] };
 
     ownerId =
       channel === 'instagram'
         ? String(process.env.IG_USER_ID || DEFAULT_IG_USER_ID).trim()
-        : String(process.env.FB_PAGE_ID || '').trim();
-    if (!ownerId) return [];
+        : String(process.env.FB_PAGE_ID || knownFbPageId || '').trim();
+
+    if (!ownerId && channel === 'facebook') {
+      try {
+        const meRes = await fetch(
+          `${GRAPH_API_BASE}/me?fields=id&access_token=${encodeURIComponent(token)}`,
+          { signal: AbortSignal.timeout(4000) }
+        );
+        const meData = await meRes.json().catch(() => ({}));
+        if (meRes.ok && meData?.id) {
+          ownerId = String(meData.id).trim();
+          recordKnownFbPageId(ownerId);
+        }
+      } catch (err) {
+        console.warn(`[Messenger] /me lookup error: ${redactGraphError(err.message)}`);
+      }
+    }
+
+    if (!ownerId) return { ok: false, messages: [] };
 
     const url =
       channel === 'instagram'
@@ -295,14 +405,14 @@ export async function fetchRecentThreadMessages(
         console.warn(
           `[Messenger] fetchRecentThreadMessages failed (${channel}, ${res.status}): ${redactGraphError(data?.error?.message || res.statusText)}`
         );
-        return [];
+        return { ok: false, messages: [] };
       }
       rawMessages = data?.data?.[0]?.messages?.data || [];
     } catch (err) {
       console.warn(
         `[Messenger] fetchRecentThreadMessages error (${channel}): ${redactGraphError(err.message)}`
       );
-      return [];
+      return { ok: false, messages: [] };
     }
   }
 
@@ -336,7 +446,15 @@ export async function fetchRecentThreadMessages(
   }
 
   parsed.sort((a, b) => a.createdTimeMs - b.createdTimeMs);
-  return parsed;
+  return { ok: true, messages: parsed };
+}
+
+export async function fetchRecentThreadMessages(
+  psid,
+  { limit = 50, maxAgeMs = 30 * 24 * 60 * 60 * 1000 } = {}
+) {
+  const res = await fetchRecentThreadMessagesWithStatus(psid, { limit, maxAgeMs });
+  return res.messages;
 }
 
 /**
