@@ -15,6 +15,7 @@ import {
   calculateStayPrice,
   ROOM_MATTRESS_POLICIES,
   getRoomFloorAvailability,
+  validateCustomerInfo,
 } from '../src/utils/availability.js';
 import {
   toolCheckAvailability,
@@ -3326,5 +3327,112 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     assert.equal(await isBotPausedForCustomer(igPsid), false);
 
     resetMessageDebounceMs();
+  });
+
+  it('TC53: blocks dummy/hallucinated phones, prevents self-HOLD "hết phòng" conflict, and exposes customer_existing_holds', async () => {
+    const sb = useSandbox();
+    clearConversationState();
+
+    const psid = '9150290685002749';
+    const otherPsid = 'other-guest-psid';
+
+    // 1. Dummy placeholder phones are rejected by validateCustomerInfo
+    assert.equal(
+      validateCustomerInfo({ customerName: 'Nguyễn Thị Bích Tuyền', phone: '0900000000' }).valid,
+      false
+    );
+    assert.equal(
+      validateCustomerInfo({ customerName: 'Nguyễn Thị Bích Tuyền', phone: '0999999999' }).valid,
+      false
+    );
+    assert.equal(
+      validateCustomerInfo({ customerName: 'Nguyễn Thị Bích Tuyền', phone: '0800000000' }).valid,
+      false
+    );
+    assert.equal(
+      validateCustomerInfo({ customerName: 'Nguyễn Thị Bích Tuyền', phone: '0908726908' }).valid,
+      true
+    );
+
+    // 2. When customer only sent her name, even a realistic-looking invented phone (0901234567) is blocked
+    const blocked = await toolCreateBookingAndQr(
+      {
+        psid,
+        customer_name: 'Nguyễn thị Bích tuyền',
+        phone: '0901234567',
+        room_id: 'DON-LUX',
+        check_in: '2027-02-09 14:00',
+        check_out: '2027-02-13 12:00',
+        guests: 2,
+      },
+      { enforceConversationPhone: true, userText: 'Nguyễn thị Bích tuyền' }
+    );
+    assert.equal(blocked.success, false);
+    assert.equal(blocked.reason, 'PHONE_NOT_PROVIDED_BY_CUSTOMER');
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 0);
+
+    // 3. Once customer provides real phone 0908726908, HOLD booking succeeds on 1-unit DON-LUX
+    const first = await toolCreateBookingAndQr(
+      {
+        psid,
+        customer_name: 'Nguyễn thị Bích tuyền',
+        phone: '0908726908',
+        room_id: 'DON-LUX',
+        check_in: '2027-02-09 14:00',
+        check_out: '2027-02-13 12:00',
+        guests: 2,
+        note: '2 người lớn + 2 bé (7 tuổi, 3 tuổi miễn phí)',
+      },
+      { enforceConversationPhone: true, userText: '0908726908' }
+    );
+    assert.equal(first.success, true);
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 1);
+
+    // 4. Retry / updated booking for SAME customer + DON-LUX + same dates reuses SAME HOLD (no self-conflict!)
+    const second = await toolCreateBookingAndQr(
+      {
+        psid,
+        customer_name: 'Nguyễn Thị Bích Tuyền',
+        phone: '0908726908',
+        room_id: 'DON-LUX',
+        check_in: '2027-02-09 14:00',
+        check_out: '2027-02-13 12:00',
+        guests: 2,
+      },
+      { enforceConversationPhone: true, userText: '0908726908' }
+    );
+    assert.equal(second.success, true);
+    assert.equal(second.reused_existing_hold, true);
+    assert.equal(second.booking_id, first.booking_id);
+    assert.equal(sb.getTabObjects('BOOKINGS').length, 1);
+
+    // 5. check_availability for the SAME customer includes customer_existing_holds so bot never blames "khách khác"
+    const availOwn = await toolCheckAvailability({
+      check_in: '2027-02-09 14:00',
+      check_out: '2027-02-13 12:00',
+      guests: 2,
+      room_id: 'DON-LUX',
+      psid,
+    });
+    assert.ok(Array.isArray(availOwn.customer_existing_holds));
+    assert.equal(availOwn.customer_existing_holds.length, 1);
+    assert.equal(availOwn.customer_existing_holds[0].booking_id, first.booking_id);
+    assert.ok(availOwn.own_hold_note.includes('CHÍNH KHÁCH NÀY'));
+
+    // 6. A DIFFERENT customer trying to book the same 1-unit DON-LUX is STILL rejected
+    const otherAttempt = await toolCreateBookingAndQr(
+      {
+        psid: otherPsid,
+        customer_name: 'Khách Khác',
+        phone: '0987654321',
+        room_id: 'DON-LUX',
+        check_in: '2027-02-09 14:00',
+        check_out: '2027-02-13 12:00',
+        guests: 2,
+      },
+      { enforceConversationPhone: true, userText: 'Khách Khác 0987654321' }
+    );
+    assert.equal(otherAttempt.success, false);
+    assert.equal(otherAttempt.reason, 'NO_AVAILABLE_UNIT');
   });
 });

@@ -188,6 +188,14 @@ export function validateCustomerInfo({ customerName = '', phone = '' }) {
     };
   }
 
+  // Reject obvious placeholder/dummy phone numbers often invented when customer only sent their name
+  if (/^0\d0{7,8}$/.test(digits) || /^0(\d)\1{8,9}$/.test(digits)) {
+    return {
+      valid: false,
+      error: 'Số điện thoại không hợp lệ (đây là số giả/mặc định, vui lòng hỏi lại SĐT thật của khách).',
+    };
+  }
+
   return {
     valid: true,
     normalizedName,

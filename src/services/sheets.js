@@ -4,6 +4,7 @@ import { google } from 'googleapis';
 import {
   calculateStayPrice,
   findAvailableUnits,
+  isBookingActive,
   parseVnDateTime,
   getVnDateParts,
   validateCustomerInfo,
@@ -373,6 +374,88 @@ export async function createBookingWithLock({
       cleaningBufferHrs: effectiveBuffer,
       now: lockNowMs,
     });
+
+    // Idempotent reuse: if this SAME customer already holds an active HOLD for the exact same
+    // room & dates, reuse & update it instead of triggering a false self-conflict "NO_AVAILABLE_UNIT"
+    // or creating duplicate HOLD rows on retry.
+    const cleanPsid = String(psid || '').trim();
+    const existingOwnHold =
+      normalizedStatus === 'HOLD' && cleanPsid
+        ? bookings.find((b) => {
+            if (String(b.psid || '').trim() !== cleanPsid) return false;
+            if (String(b.room_id || '').trim() !== String(room.room_id).trim()) return false;
+            if (String(b.status || '').trim().toUpperCase() !== 'HOLD') return false;
+            if (!isBookingActive(b, lockNowMs)) return false;
+            try {
+              return (
+                parseVnDateTime(b.check_in) === reqInMs &&
+                parseVnDateTime(b.check_out) === reqOutMs
+              );
+            } catch {
+              return false;
+            }
+          })
+        : null;
+
+    const shouldReuseExistingHold = (() => {
+      if (!existingOwnHold) return false;
+      if (!availability.available || availability.availableUnits.length === 0) {
+        return true;
+      }
+      const sameIdentity =
+        String(existingOwnHold.customer_name || existingOwnHold.guest_name || '').trim().toLowerCase() ===
+          guestName.toLowerCase() &&
+        String(existingOwnHold.phone || existingOwnHold.guest_phone || '').replace(/\D/g, '') ===
+          guestPhone.replace(/\D/g, '');
+      if (!sameIdentity) return false;
+      try {
+        const createdMs = parseVnDateTime(existingOwnHold.created_at);
+        return lockNowMs - createdMs <= 120_000;
+      } catch {
+        return false;
+      }
+    })();
+
+    if (shouldReuseExistingHold) {
+      const pricing = calculateStayPrice({
+        room,
+        checkIn,
+        checkOut,
+        guests: guestCount,
+        pricingRules,
+        enforceGuestLimit: true,
+      });
+      const holdExpiresAt = formatVnDateTime(lockNowMs + holdMinutes * 60 * 1000);
+      const updated = await updateBookingStatus(existingOwnHold.booking_id, {
+        customer_name: guestName,
+        guest_name: guestName,
+        phone: guestPhone,
+        guest_phone: guestPhone,
+        guests: guestCount,
+        guests_count: guestCount,
+        total_amount: pricing.totalPrice,
+        total_price: pricing.totalPrice,
+        deposit_amount: pricing.depositAmount,
+        hold_expires_at: holdExpiresAt,
+        ...(notes ? { note: notes, notes } : {}),
+      });
+      return {
+        success: true,
+        reusedExistingHold: true,
+        booking: {
+          ...existingOwnHold,
+          ...updated,
+          booking_id: existingOwnHold.booking_id,
+          unit_no: existingOwnHold.unit_no || updated.unit_no || '1',
+          nights: pricing.nights,
+          total_amount: pricing.totalPrice,
+          total_price: pricing.totalPrice,
+          deposit_amount: pricing.depositAmount,
+          hold_expires_at: holdExpiresAt,
+        },
+        pricing,
+      };
+    }
 
     if (!availability.available || availability.availableUnits.length === 0) {
       return {
