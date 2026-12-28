@@ -35,6 +35,7 @@ import {
   parseVndAmount,
   validateCustomerInfo,
   getRoomGuestLimits,
+  getRoomFloorAvailability,
   ROOM_MATTRESS_POLICIES,
   isBookableRoom,
   isGalleryMediaItem,
@@ -427,6 +428,12 @@ export function buildSystemInstruction(psid, customerBookingContext = null) {
     '  + `DOI-3NG` (Phòng Double Nhỏ): 2 nệm 1m2 ghép thành nệm 2m4, **sức chứa chuẩn 4 người lớn**; có thể lót thêm 1 nệm 1m2 dưới sàn nên ở tối đa 5 người lớn (có phụ thu người ở thêm).',
     '  + `DOI-4NG` (Phòng Double Lớn): 2 nệm 1m8 ghép thành nệm 3m6, **sức chứa chuẩn và tối đa 5 người lớn**, KHÔNG thể lót thêm nệm (nệm 3m6 đã rất rộng — TUYỆT ĐỐI KHÔNG nói phòng Double Lớn chỉ ở 2 người).',
     '  + `DON-TC`, `DON-VD`: KHÔNG thể lót thêm nệm.',
+    '- Quy tắc vị trí tầng & sắp xếp phòng trên cao (TUYỆT ĐỐI KHÔNG TƯ VẤN SAI):',
+    '  + `DOI-4NG` (Phòng Double Lớn — phòng đôi 4–5 người): nằm ở **tầng trên cùng**.',
+    '  + `DOI-3NG` (Phòng Double Nhỏ — phòng đôi 3–4 người): nằm ở **tầng thấp**.',
+    '  + `DON-LUX` (Phòng Luxury): nằm ở **tầng dưới cùng**.',
+    '  + `DON-TC` (Phòng Tiêu Chuẩn) & `DON-VD` (Phòng View Đồi): **có ở nhiều tầng khác nhau**.',
+    '  + Riêng `Phòng Tiêu Chuẩn` và `Phòng View Đồi`, khi khách yêu cầu phòng trên cao: BẮT BUỘC gọi `check_availability` kiểm tra trong Sheet đúng ngày khách hỏi và đọc `available_units_count` / `high_floor_available`: nếu chỉ còn **1 phòng** (`high_floor_available === false`) thì báo **hết phòng trên cao** (chỉ còn phòng tầng thấp hơn); nếu còn **từ 2 phòng trở lên** (`high_floor_available === true`) thì báo khách **"để em sắp xếp phòng trên cao cho mình"**.',
     '- Nếu đoàn đông người (vượt quá sức chứa 1 phòng đơn lẻ) nhưng homestay vẫn còn nhiều phòng trống cộng lại đủ chỗ (`can_combine_rooms === true`), hãy chủ động tư vấn phương án đặt nhiều phòng riêng biệt cho đủ số khách (tuyệt đối KHÔNG nói "ghép 2 phòng đơn thành 1 phòng đôi" vì các phòng đơn là phòng riêng biệt).',
     '- Quy tắc khi khách hỏi hạng phòng đôi (`DOI-3NG`, `DOI-4NG` hoặc phòng đôi nói chung) mà hạng phòng đôi đó đã hết: Phải thông báo rõ là hạng phòng đôi đó đã hết, tuyệt đối KHÔNG nói có thể ghép 2 phòng đơn lại thành 1 phòng đôi; thay vào đó hãy hỏi lại anh/chị xem có thể chọn **2 phòng thuộc hạng phòng đơn** riêng biệt (nếu các hạng phòng đơn `DON-TC`, `DON-VD`, `DON-LUX` còn trống từ 2 phòng trở lên) không, kèm giá từng phòng để anh/chị cân nhắc.',
     '- TUYỆT ĐỐI KHÔNG BAO GIỜ hỏi khách "có cần tìm chỗ lưu trú khác không" hoặc gợi ý khách sang chỗ ở khác. Nếu thực sự hết phòng ngày đó, hãy gợi ý khách đổi ngày lân cận hoặc liên hệ lễ tân hỗ trợ.',
@@ -652,6 +659,7 @@ function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, gues
       weekdayPrice
     );
     const unitCount = availability.availableUnits.length;
+    const floorInfo = getRoomFloorAvailability(room.room_id, unitCount);
     const holidayDates = pricing.breakdown
       .filter((n) => n.dayType === 'holiday')
       .map((n) => n.date);
@@ -664,6 +672,13 @@ function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, gues
       max_guests_with_extra_mattress: maxAllowedGuests || null,
       fits_single_room: fitsSingleRoom,
       ...(mattressPolicy ? { mattress_policy: mattressPolicy } : {}),
+      ...(floorInfo
+        ? {
+            floor_location: floorInfo.floor_location,
+            high_floor_available: floorInfo.high_floor_available,
+            high_floor_note: floorInfo.high_floor_note,
+          }
+        : {}),
       available_units_count: unitCount,
       available_units: availability.availableUnits,
       nights: pricing.nights,
@@ -2534,6 +2549,25 @@ export function detectReplyViolations(
       code: 'WRONG_DOUBLE_ROOM_CAPACITY',
       detail:
         'Báo sai sức chứa phòng Double là 2 người! Số liệu đúng: Phòng Double Nhỏ (2 nệm 1m2 ghép 2m4) chuẩn 4 người lớn, lót thêm 1 nệm 1m2 tối đa 5 người lớn; Phòng Double Lớn (2 nệm 1m8 ghép 3m6) chuẩn và tối đa 5 người lớn, KHÔNG lót thêm nệm.',
+    });
+  }
+
+  // 2c2. Wrong floor location statement for fixed-floor rooms
+  const wrongLuxuryFloorRe =
+    /phòng\s+luxury[^.!?\n,;]{0,45}(?:tầng\s+trên\s+cùng|tầng\s+cao|trên\s+cao)/i;
+  const wrongDoubleSmallFloorRe =
+    /(?:double|doulbe)\s+nhỏ[^.!?\n,;]{0,45}(?:tầng\s+trên\s+cùng|tầng\s+cao|trên\s+cao)/i;
+  const wrongDoubleLargeFloorRe =
+    /(?:double|doulbe)\s+lớn[^.!?\n,;]{0,45}(?:tầng\s+dưới\s+cùng|tầng\s+thấp|dưới\s+thấp)/i;
+  if (
+    wrongLuxuryFloorRe.test(reply) ||
+    wrongDoubleSmallFloorRe.test(reply) ||
+    wrongDoubleLargeFloorRe.test(reply)
+  ) {
+    violations.push({
+      code: 'WRONG_ROOM_FLOOR_INFO',
+      detail:
+        'Tư vấn sai vị trí tầng của phòng! Thông tin đúng: Phòng Double Lớn nằm ở tầng trên cùng; Phòng Double Nhỏ nằm ở tầng thấp; Phòng Luxury nằm ở tầng dưới cùng; Phòng Tiêu Chuẩn và Phòng View Đồi có ở nhiều tầng khác nhau.',
     });
   }
 

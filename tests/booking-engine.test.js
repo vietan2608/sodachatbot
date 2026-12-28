@@ -14,6 +14,7 @@ import {
   matchTargetRooms,
   calculateStayPrice,
   ROOM_MATTRESS_POLICIES,
+  getRoomFloorAvailability,
 } from '../src/utils/availability.js';
 import {
   toolCheckAvailability,
@@ -2870,5 +2871,132 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     } finally {
       resetMessengerHistoryFetcher();
     }
+  });
+
+  it('TC49: reports accurate room floor locations, enforces high-floor rule (>=2 units) for DON-TC/DON-VD, and catches WRONG_ROOM_FLOOR_INFO', async () => {
+    const rooms5 = [
+      {
+        room_id: 'DON-TC',
+        room_name: 'Phòng Tiêu Chuẩn',
+        max_guests: '2',
+        total_units: '3',
+        price_weekday: '450.000 ₫',
+        price_weekend: '450.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DON-VD',
+        room_name: 'Phòng View Đồi',
+        max_guests: '2',
+        total_units: '3',
+        price_weekday: '600.000 ₫',
+        price_weekend: '600.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DON-LUX',
+        room_name: 'Phòng Luxury',
+        max_guests: '2',
+        total_units: '1',
+        price_weekday: '750.000 ₫',
+        price_weekend: '750.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DOI-3NG',
+        room_name: 'Phòng Double Nhỏ',
+        max_guests: '4',
+        total_units: '1',
+        price_weekday: '700.000 ₫',
+        price_weekend: '700.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+      {
+        room_id: 'DOI-4NG',
+        room_name: 'Phòng Double Lớn',
+        max_guests: '5',
+        total_units: '1',
+        price_weekday: '800.000 ₫',
+        price_weekend: '800.000 ₫',
+        deposit_pct: '50',
+        cleaning_buffer_hrs: '2',
+      },
+    ];
+
+    // 1. All rooms free (DON-TC=3, DON-VD=3) -> high_floor_available=true for DON-TC/DON-VD
+    useSandbox({ rooms: rooms5, bookings: [] });
+    const availAll = await toolCheckAvailability({
+      check_in: '2026-12-28 14:00',
+      check_out: '2026-12-29 12:00',
+      guests: 4,
+    });
+    const byId = new Map(availAll.available_rooms.map((r) => [r.room_id, r]));
+    assert.equal(byId.get('DOI-4NG').floor_location, 'Tầng trên cùng');
+    assert.equal(byId.get('DOI-4NG').high_floor_available, true);
+    assert.equal(byId.get('DOI-3NG').floor_location, 'Tầng thấp');
+    assert.equal(byId.get('DOI-3NG').high_floor_available, false);
+    assert.equal(byId.get('DON-LUX').floor_location, 'Tầng dưới cùng');
+    assert.equal(byId.get('DON-LUX').high_floor_available, false);
+    assert.equal(byId.get('DON-TC').floor_location, 'Có ở nhiều tầng khác nhau');
+    assert.equal(byId.get('DON-TC').high_floor_available, true);
+    assert.ok(byId.get('DON-TC').high_floor_note.includes('để em sắp xếp phòng trên cao cho mình'));
+    assert.equal(byId.get('DON-VD').high_floor_available, true);
+    assert.ok(byId.get('DON-VD').high_floor_note.includes('để em sắp xếp phòng trên cao cho mình'));
+
+    // 2. Only 1 DON-VD and 1 DON-TC left (2 booked/blocked each) -> high_floor_available=false
+    useSandbox({
+      rooms: rooms5,
+      bookings: [
+        { booking_id: 'B1', room_id: 'DON-VD', unit_no: '1', check_in: '2026-12-28 14:00:00', check_out: '2026-12-29 12:00:00', status: 'CONFIRMED' },
+        { booking_id: 'B2', room_id: 'DON-VD', unit_no: '2', check_in: '2026-12-28 14:00:00', check_out: '2026-12-29 12:00:00', status: 'BLOCKED' },
+        { booking_id: 'B3', room_id: 'DON-TC', unit_no: '1', check_in: '2026-12-28 14:00:00', check_out: '2026-12-29 12:00:00', status: 'CONFIRMED' },
+        { booking_id: 'B4', room_id: 'DON-TC', unit_no: '2', check_in: '2026-12-28 14:00:00', check_out: '2026-12-29 12:00:00', status: 'CONFIRMED' },
+      ],
+    });
+    const availTight = await toolCheckAvailability({
+      check_in: '2026-12-28 14:00',
+      check_out: '2026-12-29 12:00',
+      guests: 2,
+    });
+    const tcTight = availTight.available_rooms.find((r) => r.room_id === 'DON-TC');
+    const vdTight = availTight.available_rooms.find((r) => r.room_id === 'DON-VD');
+    assert.equal(tcTight.available_units_count, 1);
+    assert.equal(tcTight.high_floor_available, false);
+    assert.ok(tcTight.high_floor_note.includes('hết phòng trên cao'));
+    assert.equal(vdTight.available_units_count, 1);
+    assert.equal(vdTight.high_floor_available, false);
+    assert.ok(vdTight.high_floor_note.includes('hết phòng trên cao'));
+
+    // Helper boundary check
+    assert.equal(getRoomFloorAvailability('DON-VD', 2).high_floor_available, true);
+    assert.equal(getRoomFloorAvailability('DON-VD', 1).high_floor_available, false);
+
+    // 3. detectReplyViolations catches WRONG_ROOM_FLOOR_INFO
+    assert.ok(
+      detectReplyViolations('Phòng Luxury ở tầng mấy?', 'Dạ Phòng Luxury nằm ở tầng trên cùng ạ.').some(
+        (v) => v.code === 'WRONG_ROOM_FLOOR_INFO'
+      )
+    );
+    assert.ok(
+      detectReplyViolations('Phòng Double Nhỏ ở tầng mấy?', 'Dạ Phòng Double Nhỏ ở tầng cao lắm nha.').some(
+        (v) => v.code === 'WRONG_ROOM_FLOOR_INFO'
+      )
+    );
+    assert.ok(
+      detectReplyViolations('Phòng Double Lớn ở tầng mấy?', 'Dạ Phòng Double Lớn nằm ở tầng dưới cùng ạ.').some(
+        (v) => v.code === 'WRONG_ROOM_FLOOR_INFO'
+      )
+    );
+    assert.equal(
+      detectReplyViolations(
+        'Phòng Double Lớn ở tầng mấy?',
+        'Dạ Phòng Double Lớn nằm ở tầng trên cùng, còn Phòng Luxury nằm ở tầng dưới cùng nha.'
+      ).length,
+      0
+    );
   });
 });

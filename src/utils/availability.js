@@ -62,6 +62,84 @@ export const ROOM_MATTRESS_POLICIES = Object.freeze({
   },
 });
 
+export const ROOM_FLOOR_POLICIES = Object.freeze({
+  'DOI-4NG': {
+    floor_location: 'Tầng trên cùng',
+    has_multiple_floors: false,
+    fixed_high_floor: true,
+  },
+  'DOI-3NG': {
+    floor_location: 'Tầng thấp',
+    has_multiple_floors: false,
+    fixed_high_floor: false,
+  },
+  'DON-LUX': {
+    floor_location: 'Tầng dưới cùng',
+    has_multiple_floors: false,
+    fixed_high_floor: false,
+  },
+  'DON-TC': {
+    floor_location: 'Có ở nhiều tầng khác nhau',
+    has_multiple_floors: true,
+    min_units_for_high_floor: 2,
+  },
+  'DON-VD': {
+    floor_location: 'Có ở nhiều tầng khác nhau',
+    has_multiple_floors: true,
+    min_units_for_high_floor: 2,
+  },
+});
+
+/**
+ * Resolve floor location and high-floor availability note for a room type.
+ * For multi-floor single rooms (DON-TC, DON-VD), high floor is only available
+ * when at least 2 units remain free on the requested dates.
+ */
+export function getRoomFloorAvailability(roomId, availableUnitsCount = 0) {
+  const key = String(roomId || '').trim().toUpperCase();
+  const policy = ROOM_FLOOR_POLICIES[key];
+  if (!policy) return null;
+
+  if (policy.has_multiple_floors) {
+    const freeCount = Number(availableUnitsCount) || 0;
+    const minRequired = policy.min_units_for_high_floor || 2;
+    if (freeCount >= minRequired) {
+      return {
+        floor_location: policy.floor_location,
+        high_floor_available: true,
+        high_floor_note:
+          'Còn từ 2 phòng trống trở lên: nếu khách yêu cầu phòng trên cao, báo khách "để em sắp xếp phòng trên cao cho mình".',
+      };
+    }
+    return {
+      floor_location: policy.floor_location,
+      high_floor_available: false,
+      high_floor_note:
+        'Chỉ còn 1 phòng trống trong lịch này: nếu khách yêu cầu phòng trên cao, PHẢI báo đã hết phòng trên cao (chỉ còn phòng ở tầng thấp hơn).',
+    };
+  }
+
+  if (key === 'DOI-4NG') {
+    return {
+      floor_location: policy.floor_location,
+      high_floor_available: true,
+      high_floor_note: 'Phòng Double Lớn nằm ở tầng trên cùng.',
+    };
+  }
+  if (key === 'DOI-3NG') {
+    return {
+      floor_location: policy.floor_location,
+      high_floor_available: false,
+      high_floor_note: 'Phòng Double Nhỏ nằm ở tầng thấp.',
+    };
+  }
+  return {
+    floor_location: policy.floor_location,
+    high_floor_available: false,
+    high_floor_note: 'Phòng Luxury nằm ở tầng dưới cùng.',
+  };
+}
+
 /**
  * Validate calendar date parts strictly (rejects 2027-02-29, 2026-04-31, etc.).
  */
