@@ -39,6 +39,7 @@ import {
   recordPageAdminEchoMessage,
   isBotPausedForCustomer,
   HUMAN_ADMIN_PAUSE_MINUTES,
+  annotateCustomerShorthands,
 } from '../src/services/ai.js';
 import {
   setMessengerHistoryFetcher,
@@ -3444,5 +3445,21 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     );
     assert.equal(otherAttempt.success, false);
     assert.equal(otherAttempt.reason, 'NO_AVAILABLE_UNIT');
+  });
+
+  it('TC54: recognizes customer bathroom shorthands (nvs / nhà vs = nhà vệ sinh)', () => {
+    useSandbox();
+    const sys = buildSystemInstruction('psid-shorthand-test');
+    assert.ok(sys.includes('nvs'));
+    assert.ok(sys.includes('nhà vs'));
+    assert.ok(sys.includes('nhà vệ sinh'));
+
+    assert.ok(annotateCustomerShorthands('phòng có nvs riêng ko').includes('nhà vệ sinh'));
+    assert.ok(annotateCustomerShorthands('NVS chung hay riêng').includes('nhà vệ sinh'));
+    assert.ok(annotateCustomerShorthands('nhà vs sạch không').includes('nhà vệ sinh'));
+    assert.ok(annotateCustomerShorthands('nha vs trong phong').includes('nhà vệ sinh'));
+
+    assert.equal(annotateCustomerShorthands('nhân viên hỗ trợ giúp mình'), 'nhân viên hỗ trợ giúp mình');
+    assert.equal(annotateCustomerShorthands('phòng 2 người'), 'phòng 2 người');
   });
 });

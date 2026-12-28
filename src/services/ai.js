@@ -433,6 +433,7 @@ export function buildSystemInstruction(psid, customerBookingContext = null) {
     `- Kênh khách đang nhắn: ${isInstagramRecipient(psid) ? 'Instagram DM' : 'Facebook Messenger'}`,
     '- Khi gọi tool `create_booking_and_qr` hoặc `request_human_support`, luôn truyền đúng `psid` này.',
     '- RÀ LẠI LỊCH SỬ TRƯỚC KHI TRẢ LỜI: Luôn xem kỹ tin nhắn cũ 30 ngày gần nhất và trạng thái đặt phòng của khách; nếu thấy khách vừa chốt phòng, đã gửi cọc hoặc đã hẹn lịch với nhân viên page trong những ngày gần đây thì nhận diện ngay là khách đã đặt phòng, KHÔNG chào hay hỏi lại như khách mới.',
+    '- TỪ VIẾT TẮT CỦA KHÁCH: `nvs` = **nhà vệ sinh** (phòng tắm / toilet, KHÔNG hiểu nhầm là nhân viên); `nhà vs` / `nha vs` = **nhà vệ sinh**.',
     '- QUAN TRỌNG VỀ GIỌNG VĂN & ĐỊNH DẠNG: Tuân thủ tuyệt đối `persona_prompt.md` — xưng hô linh hoạt khớp theo cách khách xưng (anh/chị → em; mình/chưa rõ → em/tụi em gọi mình; cô/chú → con/cháu), KHÔNG dùng Markdown (`**`, `*`, `###`, `` ` ``), KHÔNG dùng từ ngữ mùi AI ("Vui lòng cung cấp", "Khả dụng", "Theo kiểm tra", "Dựa trên dữ liệu hệ thống", "Tuyệt vời!", "Xin lưu ý rằng"), tối đa 2 câu hỏi (`?`) mỗi lượt, có thể tách đúng 1 lần `||SPLIT||` khi có 2 luồng ý rõ ràng.',
     '- QUY TẮC XỬ LÝ NĂM KHI KHÔNG GHI NĂM: Nếu khách nhắn ngày/tháng không ghi năm: (1) Nếu ngày/tháng **chưa qua** so với hôm nay thì **GIỮ NGUYÊN năm hiện tại** (ví dụ đang ngày 22/12/2026 thì `27/12` PHẢI là `2026-12-27`, TUYỆT ĐỐI KHÔNG tự nhảy sang 2027); (2) CHỈ khi ngày/tháng **đã qua** so với hôm nay mới hiểu là **năm kế tiếp** (ví dụ đang tháng 12/2026 thì `16/1 - 18/1` là `2027-01-16` đến `2027-01-18`). TUYỆT ĐỐI KHÔNG bao giờ báo khách là "ngày nằm trong quá khứ".',
     '- ẨN MÃ PHÒNG NỘI BỘ (`room_id`): Khi trả lời tin nhắn của khách, TUYỆT ĐỐI KHÔNG hiển thị mã `room_id` (như `DON-TC`, `DON-VD`, `DON-LUX`, `DOI-3NG`, `DOI-4NG`, `CANH-QUAN`, `SAN-THUONG`, `PARKING`, `THUE-XE-MAY`). Chỉ gọi bằng tên hạng phòng (`room_name`, ví dụ: Phòng Tiêu Chuẩn, Phòng View Đồi, Phòng Luxury, Phòng Double Nhỏ, Phòng Double Lớn) hoặc gọi tự nhiên là "cảnh quan/sân thượng/chỗ đậu xe/xe máy của home". Chỉ dùng `room_id` ngầm khi gọi hàm tool.',
@@ -2708,6 +2709,18 @@ const BANNED_AI_PHRASES_RE = [
   /ngày mới thật/i,
 ];
 
+const SHORTHAND_BATHROOM_RE = /(?:^|[^\p{L}\p{N}])(nvs|nh[aà]\s+vs)(?=$|[^\p{L}\p{N}])/iu;
+
+/**
+ * Append a subtle disambiguation note when a customer uses bathroom shorthands
+ * (`nvs`, `nhà vs`, `nha vs`) so fast LLM models never misread `nvs` as "nhân viên".
+ */
+export function annotateCustomerShorthands(text) {
+  const raw = String(text || '');
+  if (!raw || !SHORTHAND_BATHROOM_RE.test(raw)) return raw;
+  return `${raw}\n[Ghi chú từ viết tắt: nvs / nhà vs = nhà vệ sinh]`;
+}
+
 export function isShortCourtesyAck(text) {
   const clean = String(text || '').trim();
   if (!clean || clean.length > 35 || clean.includes('?')) return false;
@@ -3137,7 +3150,7 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
 
     const userParts = [...nonReceiptImageParts];
     if (userText) {
-      userParts.push({ text: userText });
+      userParts.push({ text: annotateCustomerShorthands(userText) });
     } else {
       userParts.push({
         text: 'Khách vừa gửi hình ảnh này (không phải biên lai chuyển khoản). Hãy xem ảnh và trả lời thân thiện, đúng ngữ cảnh tư vấn homestay.',
