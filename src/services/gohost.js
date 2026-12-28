@@ -147,6 +147,14 @@ function normalizePhoneDigits(phone = '') {
   return String(phone || '').replace(/\D/g, '');
 }
 
+function normalizeGohostRoomUnit(value = '') {
+  const raw = String(value ?? '').trim();
+  if (!raw || raw.toLowerCase() === 'null' || raw.toLowerCase() === 'undefined') {
+    return '';
+  }
+  return raw.toUpperCase();
+}
+
 function addDaysToDateStr(dateStr, days) {
   const [y, m, d] = dateStr.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d + days));
@@ -736,8 +744,12 @@ export async function syncGohostBookingToSheet(
           rawRoomType: rm.roomTypeTitle,
         });
 
+        const incomingUnit = normalizeGohostRoomUnit(rm.roomUnit);
+        const nextUnitNo = incomingUnit || String(row.unit_no || '').trim();
+
         const changed =
           String(row.room_id || '').trim() !== String(targetRoomId || '').trim() ||
+          String(row.unit_no || '').trim() !== nextUnitNo ||
           normalizeDateOnly(row.check_in) !== normalizeDateOnly(checkInStr) ||
           normalizeDateOnly(row.check_out) !== normalizeDateOnly(checkOutStr) ||
           currentStatus !== nextStatus ||
@@ -756,6 +768,9 @@ export async function syncGohostBookingToSheet(
           note: nextNote,
           notes: nextNote,
         };
+        if (incomingUnit) {
+          updates.unit_no = nextUnitNo;
+        }
         if (isGhRow && rm.amount > 0) {
           updates.total_amount = String(rm.amount);
         }
@@ -815,7 +830,7 @@ export async function syncGohostBookingToSheet(
         customer_name: booking.customerName || `Khách ${booking.sourceName || 'GoHost'}`,
         phone: booking.customerPhone || '',
         room_id: sheetRoomId,
-        unit_no: '', // Leave empty so availability.js subtracts cleanly against total_units
+        unit_no: normalizeGohostRoomUnit(rm.roomUnit),
         check_in: `${rm.checkinDate} ${rm.arrivalHour}`,
         check_out: `${rm.checkoutDate} ${rm.departureHour}`,
         guests: String(rm.guests || 2),

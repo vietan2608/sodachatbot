@@ -108,9 +108,9 @@ export function buildDepositConfirmedMessage({ booking, roomName = 'homestay', a
   const cleanAmt = Math.max(0, Math.round(Number(amount) || 0));
 
   if (cleanAmt > 0) {
-    return `Dạ homestay đã nhận được tiền cọc ${cleanAmt.toLocaleString('vi-VN')}đ cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${cleanRoomName} - Căn ${unitNo}, nhận phòng ${checkIn}). Hẹn gặp anh/chị tại Đà Lạt nhé!`;
+    return `Dạ homestay đã nhận được tiền cọc ${cleanAmt.toLocaleString('vi-VN')}đ cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${cleanRoomName}, nhận phòng ${checkIn}). Hẹn gặp anh/chị tại Đà Lạt nhé!`;
   }
-  return `Dạ homestay đã nhận được tiền cọc cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${cleanRoomName} - Căn ${unitNo}, nhận phòng ${checkIn}). Hẹn gặp anh/chị tại Đà Lạt nhé!`;
+  return `Dạ homestay đã nhận được tiền cọc cho mã đơn ${bookingId} và giữ phòng thành công rồi ạ (${cleanRoomName}, nhận phòng ${checkIn}). Hẹn gặp anh/chị tại Đà Lạt nhé!`;
 }
 
 function armTimer(entry) {

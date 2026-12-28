@@ -31,6 +31,7 @@ export const TAB_HEADERS = Object.freeze({
     'image_attachment_ids',
     'video_attachment_ids',
     'description',
+    'units',
   ],
   BOOKINGS: [
     'booking_id',

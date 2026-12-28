@@ -458,12 +458,14 @@ export function buildSystemInstruction(psid, customerBookingContext = null) {
     '  + `DOI-3NG` (Phòng Double Nhỏ): 2 nệm 1m2 ghép thành nệm 2m4, **sức chứa chuẩn 4 người lớn**; có thể lót thêm 1 nệm 1m2 dưới sàn nên ở tối đa 5 người lớn (có phụ thu người ở thêm).',
     '  + `DOI-4NG` (Phòng Double Lớn): 2 nệm 1m8 ghép thành nệm 3m6, **sức chứa chuẩn và tối đa 5 người lớn**, KHÔNG thể lót thêm nệm (nệm 3m6 đã rất rộng — TUYỆT ĐỐI KHÔNG nói phòng Double Lớn chỉ ở 2 người).',
     '  + `DON-TC`, `DON-VD`: KHÔNG thể lót thêm nệm.',
-    '- Quy tắc vị trí tầng & sắp xếp phòng trên cao (TUYỆT ĐỐI KHÔNG TƯ VẤN SAI):',
-    '  + `DOI-4NG` (Phòng Double Lớn — phòng đôi 4–5 người): nằm ở **tầng trên cùng**.',
-    '  + `DOI-3NG` (Phòng Double Nhỏ — phòng đôi 3–4 người): nằm ở **tầng thấp**.',
-    '  + `DON-LUX` (Phòng Luxury): nằm ở **tầng dưới cùng**.',
-    '  + `DON-TC` (Phòng Tiêu Chuẩn) & `DON-VD` (Phòng View Đồi): **có ở nhiều tầng khác nhau**.',
-    '  + Riêng `Phòng Tiêu Chuẩn` và `Phòng View Đồi`, khi khách yêu cầu phòng trên cao: BẮT BUỘC gọi `check_availability` kiểm tra trong Sheet đúng ngày khách hỏi và đọc `available_units_count` / `high_floor_available`: nếu chỉ còn **1 phòng** (`high_floor_available === false`) thì báo **hết phòng trên cao** (chỉ còn phòng tầng thấp hơn); nếu còn **từ 2 phòng trở lên** (`high_floor_available === true`) thì báo khách **"để em sắp xếp phòng trên cao cho mình"**.',
+    '- Quy tắc vị trí tầng & sắp xếp phòng cao (TUYỆT ĐỐI KHÔNG TƯ VẤN SAI & TUYỆT ĐỐI KHÔNG GHI MÃ/SỐ PHÒNG CHO KHÁCH):',
+    '  + `DOI-4NG` (Phòng Double Lớn — phòng đôi 4–5 người): nằm ở **tầng 2 (tầng trên cao nhất)**.',
+    '  + `DOI-3NG` (Phòng Double Nhỏ — phòng đôi 3–4 người): nằm ở **tầng dưới**.',
+    '  + `DON-LUX` (Phòng Luxury): nằm ở **tầng thấp nhất**.',
+    '  + `DON-TC` (Phòng Tiêu Chuẩn): **có ở tầng 2 (trên cao nhất), tầng dưới và tầng thấp nhất**.',
+    '  + `DON-VD` (Phòng View Đồi): **có ở tầng 2 (trên cao nhất), tầng 1 (trên cao) và tầng dưới**.',
+    '  + Khi khách yêu cầu **phòng cao**: BẮT BUỘC gọi `check_availability` và đọc `high_floor_available` của đúng hạng phòng khách hỏi: nếu `true` (còn phòng tầng 1 hoặc tầng 2) → báo khách **"để em sắp xếp phòng trên cao cho mình"**; nếu `false` (chỉ còn phòng tầng dưới hoặc tầng thấp nhất) → báo **"đã có khách đặt hết phòng cao"** (chỉ còn phòng tầng dưới/tầng thấp).',
+    '  + **CẤM LỘ MÃ/SỐ PHÒNG**: TUYỆT ĐỐI KHÔNG viết các mã phòng/số phòng như `102`, `201`, `202`, `203`, `B101`, `B102`, `B103`, `B201`, `B202` trong tin nhắn gửi khách — chỉ dùng cách gọi tầng tự nhiên (tầng 2, tầng 1, tầng dưới, tầng thấp nhất).',
     '- Nếu đoàn đông người (vượt quá sức chứa 1 phòng đơn lẻ) nhưng homestay vẫn còn nhiều phòng trống cộng lại đủ chỗ (`can_combine_rooms === true`), hãy chủ động tư vấn phương án đặt nhiều phòng riêng biệt cho đủ số khách (tuyệt đối KHÔNG nói "ghép 2 phòng đơn thành 1 phòng đôi" vì các phòng đơn là phòng riêng biệt).',
     '- Quy tắc khi khách hỏi hạng phòng đôi (`DOI-3NG`, `DOI-4NG` hoặc phòng đôi nói chung) mà hạng phòng đôi đó đã hết: Phải thông báo rõ là hạng phòng đôi đó đã hết, tuyệt đối KHÔNG nói có thể ghép 2 phòng đơn lại thành 1 phòng đôi; thay vào đó hãy hỏi lại anh/chị xem có thể chọn **2 phòng thuộc hạng phòng đơn** riêng biệt (nếu các hạng phòng đơn `DON-TC`, `DON-VD`, `DON-LUX` còn trống từ 2 phòng trở lên) không, kèm giá từng phòng để anh/chị cân nhắc.',
     '- TUYỆT ĐỐI KHÔNG BAO GIỜ hỏi khách "có cần tìm chỗ lưu trú khác không" hoặc gợi ý khách sang chỗ ở khác. Nếu thực sự hết phòng ngày đó, hãy gợi ý khách đổi ngày lân cận hoặc liên hệ lễ tân hỗ trợ.',
@@ -697,7 +699,9 @@ function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, gues
       weekdayPrice
     );
     const unitCount = availability.availableUnits.length;
-    const floorInfo = getRoomFloorAvailability(room.room_id, unitCount);
+    const floorInfo = getRoomFloorAvailability(room.room_id, availability.availableUnits, {
+      unassignedBusyCount: availability.unassignedBusyCount || 0,
+    });
     const holidayDates = pricing.breakdown
       .filter((n) => n.dayType === 'holiday')
       .map((n) => n.date);
@@ -718,6 +722,9 @@ function buildAvailableRoomsReport({ roomAvailabilities, checkIn, checkOut, gues
         ? {
             floor_location: floorInfo.floor_location,
             high_floor_available: floorInfo.high_floor_available,
+            ...(Array.isArray(floorInfo.available_floor_tiers)
+              ? { available_floor_tiers: floorInfo.available_floor_tiers }
+              : {}),
             high_floor_note: floorInfo.high_floor_note,
           }
         : {}),
@@ -2146,23 +2153,39 @@ async function executeFunctionCall(call, psid, { userText = '' } = {}) {
   switch (call.name) {
     case 'check_availability': {
       const res = await toolCheckAvailability({ ...args, psid });
+      const stripUnitCodes = (list) =>
+        Array.isArray(list)
+          ? list.map(({ available_units, ...roomRest }) => roomRest)
+          : list;
       if (res && Array.isArray(res.rooms_to_quote) && res.rooms_to_quote.length > 0) {
         const { rooms_to_quote, ...rest } = res;
         return {
           ...rest,
           available_count: rooms_to_quote.length,
-          available_rooms: rooms_to_quote,
+          available_rooms: stripUnitCodes(rooms_to_quote),
+        };
+      }
+      if (res && Array.isArray(res.available_rooms)) {
+        return {
+          ...res,
+          available_rooms: stripUnitCodes(res.available_rooms),
         };
       }
       return res;
     }
     case 'send_room_photos':
       return toolSendRoomPhotos(args, psid, { userText });
-    case 'create_booking_and_qr':
-      return toolCreateBookingAndQr(
+    case 'create_booking_and_qr': {
+      const bookingRes = await toolCreateBookingAndQr(
         { ...args, psid: args.psid || psid },
         { enforceConversationPhone: true, userText }
       );
+      if (bookingRes && typeof bookingRes === 'object' && 'unit_no' in bookingRes) {
+        const { unit_no, ...safeBookingRes } = bookingRes;
+        return safeBookingRes;
+      }
+      return bookingRes;
+    }
     case 'notify_manager_telegram':
       return toolNotifyManagerTelegram(args);
     case 'request_human_support':
@@ -2844,7 +2867,19 @@ export function detectReplyViolations(
     violations.push({
       code: 'WRONG_ROOM_FLOOR_INFO',
       detail:
-        'Tư vấn sai vị trí tầng của phòng! Thông tin đúng: Phòng Double Lớn nằm ở tầng trên cùng; Phòng Double Nhỏ nằm ở tầng thấp; Phòng Luxury nằm ở tầng dưới cùng; Phòng Tiêu Chuẩn và Phòng View Đồi có ở nhiều tầng khác nhau.',
+        'Tư vấn sai vị trí tầng của phòng! Thông tin đúng: Phòng Double Lớn nằm ở tầng 2 (trên cao nhất); Phòng Double Nhỏ nằm ở tầng dưới; Phòng Luxury nằm ở tầng thấp nhất; Phòng Tiêu Chuẩn có ở tầng 2, tầng dưới và tầng thấp nhất; Phòng View Đồi có ở tầng 2, tầng 1 và tầng dưới.',
+    });
+  }
+
+  // 2c2b. Never leak internal room/unit codes (102, 201, 202, 203, B101..B202) to customers
+  if (
+    /\b(?:B101|B102|B103|B201|B202)\b/i.test(reply) ||
+    /(?:phòng|căn|mã|số)\s*(?:102|201|202|203)\b/i.test(reply)
+  ) {
+    violations.push({
+      code: 'LEAKED_ROOM_UNIT_CODE',
+      detail:
+        'Tuyệt đối KHÔNG ghi mã/số phòng nội bộ (102, 201, 202, 203, B101, B102, B103, B201, B202) cho khách! Hãy xóa mã số phòng đó và chỉ nói tầng tự nhiên (tầng 2, tầng 1, tầng dưới hoặc tầng thấp nhất).',
     });
   }
 

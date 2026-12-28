@@ -62,60 +62,121 @@ export const ROOM_MATTRESS_POLICIES = Object.freeze({
   },
 });
 
+export const UNIT_FLOOR_TIERS = Object.freeze({
+  201: { tier: 'floor2', label: 'Tầng 2 (trên cao nhất)', isHighFloor: true },
+  202: { tier: 'floor2', label: 'Tầng 2 (trên cao nhất)', isHighFloor: true },
+  203: { tier: 'floor2', label: 'Tầng 2 (trên cao nhất)', isHighFloor: true },
+  102: { tier: 'floor1', label: 'Tầng 1 (trên cao)', isHighFloor: true },
+  B101: { tier: 'lower', label: 'Tầng dưới', isHighFloor: false },
+  B102: { tier: 'lower', label: 'Tầng dưới', isHighFloor: false },
+  B103: { tier: 'lower', label: 'Tầng dưới', isHighFloor: false },
+  B201: { tier: 'lowest', label: 'Tầng thấp nhất', isHighFloor: false },
+  B202: { tier: 'lowest', label: 'Tầng thấp nhất', isHighFloor: false },
+});
+
+export const DEFAULT_ROOM_UNITS = Object.freeze({
+  'DON-TC': ['202', 'B102', 'B202'],
+  'DON-VD': ['203', '102', 'B103'],
+  'DON-LUX': ['B201'],
+  'DOI-3NG': ['B101'],
+  'DOI-4NG': ['201'],
+});
+
+export function getUnitFloorInfo(unitCode) {
+  const key = String(unitCode || '').trim().toUpperCase();
+  return UNIT_FLOOR_TIERS[key] || null;
+}
+
+export function isHighFloorUnit(unitCode) {
+  return Boolean(getUnitFloorInfo(unitCode)?.isHighFloor);
+}
+
 export const ROOM_FLOOR_POLICIES = Object.freeze({
   'DOI-4NG': {
-    floor_location: 'Tầng trên cùng',
+    floor_location: 'Tầng 2 (trên cao nhất)',
     has_multiple_floors: false,
     fixed_high_floor: true,
   },
   'DOI-3NG': {
-    floor_location: 'Tầng thấp',
+    floor_location: 'Tầng dưới',
     has_multiple_floors: false,
     fixed_high_floor: false,
   },
   'DON-LUX': {
-    floor_location: 'Tầng dưới cùng',
+    floor_location: 'Tầng thấp nhất',
     has_multiple_floors: false,
     fixed_high_floor: false,
   },
   'DON-TC': {
-    floor_location: 'Có ở nhiều tầng khác nhau',
+    floor_location: 'Có ở nhiều tầng (tầng 2, tầng dưới và tầng thấp nhất)',
     has_multiple_floors: true,
     min_units_for_high_floor: 2,
   },
   'DON-VD': {
-    floor_location: 'Có ở nhiều tầng khác nhau',
+    floor_location: 'Có ở nhiều tầng (tầng 2, tầng 1 và tầng dưới)',
     has_multiple_floors: true,
     min_units_for_high_floor: 2,
   },
 });
 
+const HIGH_FLOOR_AVAILABLE_NOTE =
+  'Còn phòng ở tầng 1 hoặc tầng 2 của hạng phòng này: nếu khách yêu cầu phòng cao, báo khách "để em sắp xếp phòng trên cao cho mình" (TUYỆT ĐỐI KHÔNG ghi mã/số phòng như 102, 201, 202, 203).';
+const HIGH_FLOOR_SOLD_OUT_NOTE =
+  'Hạng phòng này chỉ còn phòng tầng dưới/tầng thấp nhất (hoặc đã có khách đặt hết phòng cao): nếu khách yêu cầu phòng cao, PHẢI báo "đã có khách đặt hết phòng cao" (chỉ còn phòng tầng dưới/tầng thấp), TUYỆT ĐỐI KHÔNG ghi mã/số phòng như B101, B102, B103, B201, B202.';
+
 /**
  * Resolve floor location and high-floor availability note for a room type.
- * For multi-floor single rooms (DON-TC, DON-VD), high floor is only available
- * when at least 2 units remain free on the requested dates.
+ * Supports BOTH real unit arrays (e.g. ['102', 'B103']) synced from GoHost
+ * and legacy numeric counts (e.g. 2) for fallback when unit codes are unknown.
  */
-export function getRoomFloorAvailability(roomId, availableUnitsCount = 0) {
+export function getRoomFloorAvailability(
+  roomId,
+  availableUnitsOrCount = 0,
+  { unassignedBusyCount = 0 } = {}
+) {
   const key = String(roomId || '').trim().toUpperCase();
   const policy = ROOM_FLOOR_POLICIES[key];
   if (!policy) return null;
 
   if (policy.has_multiple_floors) {
-    const freeCount = Number(availableUnitsCount) || 0;
+    const isArray = Array.isArray(availableUnitsOrCount);
+    const availableUnits = isArray
+      ? availableUnitsOrCount.map((u) => String(u || '').trim().toUpperCase()).filter(Boolean)
+      : [];
+    const freeCount = isArray ? availableUnits.length : Number(availableUnitsOrCount) || 0;
     const minRequired = policy.min_units_for_high_floor || 2;
+    const hasNamedFloorCodes = isArray && availableUnits.some((u) => Boolean(getUnitFloorInfo(u)));
+
+    if (hasNamedFloorCodes) {
+      const freeHighUnits = availableUnits.filter(isHighFloorUnit);
+      const floorLabels = [];
+      for (const u of availableUnits) {
+        const lbl = getUnitFloorInfo(u)?.label;
+        if (lbl && !floorLabels.includes(lbl)) floorLabels.push(lbl);
+      }
+      const highAvailable =
+        unassignedBusyCount === 0
+          ? freeHighUnits.length > 0
+          : freeHighUnits.length > 0 && freeCount >= minRequired;
+      return {
+        floor_location: policy.floor_location,
+        high_floor_available: highAvailable,
+        available_floor_tiers: floorLabels,
+        high_floor_note: highAvailable ? HIGH_FLOOR_AVAILABLE_NOTE : HIGH_FLOOR_SOLD_OUT_NOTE,
+      };
+    }
+
     if (freeCount >= minRequired) {
       return {
         floor_location: policy.floor_location,
         high_floor_available: true,
-        high_floor_note:
-          'Còn từ 2 phòng trống trở lên: nếu khách yêu cầu phòng trên cao, báo khách "để em sắp xếp phòng trên cao cho mình".',
+        high_floor_note: HIGH_FLOOR_AVAILABLE_NOTE,
       };
     }
     return {
       floor_location: policy.floor_location,
       high_floor_available: false,
-      high_floor_note:
-        'Chỉ còn 1 phòng trống trong lịch này: nếu khách yêu cầu phòng trên cao, PHẢI báo đã hết phòng trên cao (chỉ còn phòng ở tầng thấp hơn).',
+      high_floor_note: HIGH_FLOOR_SOLD_OUT_NOTE,
     };
   }
 
@@ -123,20 +184,23 @@ export function getRoomFloorAvailability(roomId, availableUnitsCount = 0) {
     return {
       floor_location: policy.floor_location,
       high_floor_available: true,
-      high_floor_note: 'Phòng Double Lớn nằm ở tầng trên cùng.',
+      high_floor_note:
+        'Phòng Double Lớn nằm ở tầng 2 (tầng trên cao nhất). TUYỆT ĐỐI KHÔNG ghi số phòng 201 ra cho khách.',
     };
   }
   if (key === 'DOI-3NG') {
     return {
       floor_location: policy.floor_location,
       high_floor_available: false,
-      high_floor_note: 'Phòng Double Nhỏ nằm ở tầng thấp.',
+      high_floor_note:
+        'Phòng Double Nhỏ nằm ở tầng dưới. TUYỆT ĐỐI KHÔNG ghi mã phòng B101 ra cho khách.',
     };
   }
   return {
     floor_location: policy.floor_location,
     high_floor_available: false,
-    high_floor_note: 'Phòng Luxury nằm ở tầng dưới cùng.',
+    high_floor_note:
+      'Phòng Luxury nằm ở tầng thấp nhất. TUYỆT ĐỐI KHÔNG ghi mã phòng B201 ra cho khách.',
   };
 }
 
@@ -490,6 +554,7 @@ function computeBusyUnitsForWindow({
   bufferMs,
 }) {
   const busySet = new Set();
+  const explicitBusyUnits = [];
   const unassignedIntervals = [];
   const earliestFreeCandidates = [];
 
@@ -498,8 +563,14 @@ function computeBusyUnitsForWindow({
     const overlaps = reqInMs < readyMs && reqOutMs > item.existingInMs;
     if (!overlaps) continue;
 
-    if (item.unitNo && allUnits.includes(item.unitNo) && !busySet.has(item.unitNo)) {
-      busySet.add(item.unitNo);
+    const unitNorm = item.unitNo ? String(item.unitNo).trim().toUpperCase() : '';
+    const matchedUnit = unitNorm
+      ? allUnits.find((u) => String(u).trim().toUpperCase() === unitNorm)
+      : null;
+
+    if (matchedUnit && !busySet.has(matchedUnit)) {
+      busySet.add(matchedUnit);
+      explicitBusyUnits.push(matchedUnit);
     } else {
       unassignedIntervals.push({ start: item.existingInMs, end: readyMs });
     }
@@ -512,6 +583,7 @@ function computeBusyUnitsForWindow({
   // Interval Track Packing for unassigned/blank/duplicate unit_no bookings:
   // Back-to-back non-overlapping OTA stays pack onto the same virtual unit
   // instead of falsely consuming separate physical units.
+  let unassignedBusyCount = 0;
   if (unassignedIntervals.length > 0) {
     unassignedIntervals.sort((a, b) => a.start - b.start || a.end - b.end);
     const trackEnds = [];
@@ -529,8 +601,18 @@ function computeBusyUnitsForWindow({
       }
     }
 
-    let remaining = trackEnds.length;
-    for (const unit of allUnits) {
+    unassignedBusyCount = trackEnds.length;
+    let remaining = unassignedBusyCount;
+    // Pack lower-floor units first when named floor units exist so explicitly unbooked
+    // high-floor units remain identifiable (while still conservatively flagging unassignedBusyCount > 0).
+    const packingOrder = allUnits.some((u) => Boolean(getUnitFloorInfo(u)))
+      ? [
+          ...allUnits.filter((u) => !isHighFloorUnit(u)),
+          ...allUnits.filter((u) => isHighFloorUnit(u)),
+        ]
+      : allUnits;
+
+    for (const unit of packingOrder) {
       if (remaining <= 0) break;
       if (!busySet.has(unit)) {
         busySet.add(unit);
@@ -539,7 +621,7 @@ function computeBusyUnitsForWindow({
     }
   }
 
-  return { busySet, earliestFreeCandidates };
+  return { busySet, explicitBusyUnits, unassignedBusyCount, earliestFreeCandidates };
 }
 
 /**
@@ -583,7 +665,12 @@ export function findAvailableUnits({
     };
   });
 
-  const { busySet, earliestFreeCandidates } = computeBusyUnitsForWindow({
+  const {
+    busySet,
+    explicitBusyUnits,
+    unassignedBusyCount,
+    earliestFreeCandidates,
+  } = computeBusyUnitsForWindow({
     allUnits,
     normalizedBookings,
     reqInMs,
@@ -617,6 +704,8 @@ export function findAvailableUnits({
     available: availableUnits.length > 0,
     availableUnits,
     busyUnits,
+    explicitBusyUnits,
+    unassignedBusyCount,
     cleaningBufferHrs: effectiveBufferHrs,
     ...(suggestedCheckIn ? { suggestedCheckIn } : {}),
   };

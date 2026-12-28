@@ -837,4 +837,77 @@ describe('GoHost PMS two-way integration', () => {
     });
     assert.equal(bookOpen.success, true);
   });
+
+  it('GH09: syncGohostBookingToSheet syncs room_unit into BOOKINGS.unit_no on create and move, keeping empty when null', async () => {
+    const { sb } = setupSandboxWithGohost({
+      bookings: [],
+      handler: () => ({ status: 200, body: { success: true } }),
+    });
+
+    // 1. Create booking with room_unit = "203"
+    const res1 = await syncGohostBookingToSheet({
+      id: 'GOYUNIT1',
+      status: 'confirmed',
+      source_name: 'booking',
+      customer: { name: 'Khach Tang Cao', phone: '0901119988' },
+      booking_rooms: [
+        {
+          id: 'gr-unit-1',
+          room_type: 'Phòng view đồi',
+          room_unit: '203',
+          checkin_date: '2027-01-15',
+          checkout_date: '2027-01-17',
+          amount: 1200000,
+          occupancy: { adults: 2 },
+        },
+      ],
+    });
+    assert.equal(res1.created, 1);
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].unit_no, '203');
+
+    // 2. Move booking on GoHost to "B103" -> unit_no updates on Sheet
+    const res2 = await syncGohostBookingToSheet({
+      id: 'GOYUNIT1',
+      status: 'confirmed',
+      source_name: 'booking',
+      customer: { name: 'Khach Tang Cao', phone: '0901119988' },
+      booking_rooms: [
+        {
+          id: 'gr-unit-1',
+          room_type: 'Phòng view đồi',
+          room_unit: 'b103',
+          checkin_date: '2027-01-15',
+          checkout_date: '2027-01-17',
+          amount: 1200000,
+          occupancy: { adults: 2 },
+        },
+      ],
+    });
+    assert.equal(res2.updated, 1);
+    assert.equal(sb.getTabObjects('BOOKINGS')[0].unit_no, 'B103');
+
+    // 3. Booking with room_unit = null keeps unit_no empty
+    const res3 = await syncGohostBookingToSheet({
+      id: 'GOYUNIT2',
+      status: 'new',
+      source_name: 'agoda',
+      customer: { name: 'Khach Chua Xep', phone: '0902229988' },
+      booking_rooms: [
+        {
+          id: 'gr-unit-2',
+          room_type: 'Phòng tiêu chuẩn',
+          room_unit: null,
+          checkin_date: '2027-01-18',
+          checkout_date: '2027-01-19',
+          amount: 450000,
+          occupancy: { adults: 2 },
+        },
+      ],
+    });
+    assert.equal(res3.created, 1);
+    assert.equal(
+      sb.getTabObjects('BOOKINGS').find((b) => b.booking_id === 'GH-GOYUNIT2').unit_no,
+      ''
+    );
+  });
 });
