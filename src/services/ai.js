@@ -272,21 +272,137 @@ function getCurrentVnTimeString() {
   }).format(nowDate());
 }
 
-function buildSystemInstruction(psid) {
+const RECENT_HISTORY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const RECENT_CONFIRMED_CREATED_MS = 14 * 24 * 60 * 60 * 1000;
+const RECENT_CHECKOUT_GRACE_MS = 2 * 24 * 60 * 60 * 1000;
+
+/**
+ * Fetch active/recent bookings for a specific customer PSID from Google Sheets
+ * so returning guests who already booked recently are never greeted like brand-new leads.
+ */
+export async function getRecentCustomerBookingContext(psid, currentNowMs = nowMs()) {
+  const key = String(psid || '').trim();
+  if (!key) return { hasActiveOrRecentBooking: false, bookings: [] };
+
+  const [bookings, rooms] = await Promise.all([
+    getBookings().catch(() => []),
+    getRooms().catch(() => []),
+  ]);
+
+  const roomById = new Map(
+    (rooms || []).map((r) => [String(r.room_id || '').trim(), r])
+  );
+
+  const matched = [];
+  for (const b of bookings || []) {
+    if (String(b.psid || '').trim() !== key) continue;
+    const status = String(b.status || '').trim().toUpperCase();
+    if (status === 'CANCELLED' || status === 'CANCELED') continue;
+
+    if (status === 'CONFIRMED') {
+      let checkOutMs = NaN;
+      let createdMs = NaN;
+      try {
+        if (b.check_out) checkOutMs = parseVnDateTime(b.check_out);
+      } catch {
+        checkOutMs = NaN;
+      }
+      try {
+        if (b.created_at) createdMs = parseVnDateTime(b.created_at);
+      } catch {
+        createdMs = NaN;
+      }
+      const upcomingOrRecentStay =
+        Number.isFinite(checkOutMs) && checkOutMs >= currentNowMs - RECENT_CHECKOUT_GRACE_MS;
+      const recentlyCreated =
+        Number.isFinite(createdMs) && createdMs >= currentNowMs - RECENT_CONFIRMED_CREATED_MS;
+      if (!upcomingOrRecentStay && !recentlyCreated) continue;
+    } else if (status === 'HOLD') {
+      const noteText = `${b.note || ''} ${b.notes || ''}`;
+      const awaitingReceipt =
+        pendingReceiptBookings.has(String(b.booking_id || '').trim()) ||
+        noteText.includes('[CHO_DUYET_BIEN_LAI]');
+      let holdActive = false;
+      if (b.hold_expires_at && String(b.hold_expires_at).trim()) {
+        try {
+          holdActive = currentNowMs < parseVnDateTime(b.hold_expires_at);
+        } catch {
+          holdActive = false;
+        }
+      }
+      if (!holdActive && !awaitingReceipt) continue;
+    } else {
+      continue;
+    }
+
+    const room = roomById.get(String(b.room_id || '').trim());
+    matched.push({
+      booking_id: String(b.booking_id || '').trim(),
+      status,
+      customer_name: String(b.customer_name || b.guest_name || '').trim(),
+      phone: String(b.phone || b.guest_phone || '').trim(),
+      room_id: String(b.room_id || '').trim(),
+      room_name: room ? formatPublicRoomName(room) : String(b.room_id || '').trim(),
+      check_in: String(b.check_in || '').trim(),
+      check_out: String(b.check_out || '').trim(),
+      guests: String(b.guests || b.guests_count || '').trim(),
+      total_amount: parseVndAmount(b.total_amount ?? b.total_price, 0),
+      deposit_amount: parseVndAmount(b.deposit_amount, 0),
+      hold_expires_at: String(b.hold_expires_at || '').trim(),
+      awaiting_receipt: `${b.note || ''} ${b.notes || ''}`.includes('[CHO_DUYET_BIEN_LAI]'),
+    });
+  }
+
+  matched.sort((a, b) => String(a.check_in || '').localeCompare(String(b.check_in || '')));
+  return {
+    hasActiveOrRecentBooking: matched.length > 0,
+    bookings: matched,
+  };
+}
+
+export function buildSystemInstruction(psid, customerBookingContext = null) {
   const persona = loadPersonaPrompt();
   const kb = loadKnowledgeBase();
   const vnNow = getCurrentVnTimeString();
+
+  const bookingContextLines = [];
+  if (customerBookingContext?.hasActiveOrRecentBooking && Array.isArray(customerBookingContext.bookings)) {
+    bookingContextLines.push(
+      '',
+      '# TRẠNG THÁI ĐẶT PHÒNG GẦN ĐÂY CỦA KHÁCH NÀY (TỪ SỔ PHÒNG — ĐỌC KỸ TRƯỚC KHI TRẢ LỜI)'
+    );
+    for (const bk of customerBookingContext.bookings) {
+      const statusLabel =
+        bk.status === 'CONFIRMED'
+          ? 'ĐÃ CHỐT CỌC (CONFIRMED)'
+          : bk.awaiting_receipt
+            ? 'ĐANG GIỮ CHỖ - CHỜ DUYỆT BIÊN LAI (HOLD)'
+            : `ĐANG GIỮ CHỖ CHỜ CỌC (HOLD tới ${bk.hold_expires_at || 'N/A'})`;
+      bookingContextLines.push(
+        `- Mã đơn ${bk.booking_id} | Trạng thái: ${statusLabel} | Khách: ${bk.customer_name || 'N/A'} (${bk.phone || 'N/A'}) | Phòng: ${bk.room_name} | Nhận - Trả: ${bk.check_in} → ${bk.check_out} | Số khách: ${bk.guests || '-'} | Tổng tiền: ${formatVnd(bk.total_amount)} | Cọc: ${formatVnd(bk.deposit_amount)}`
+      );
+    }
+    bookingContextLines.push(
+      '- QUY TẮC BẮT BUỘC VỚI KHÁCH ĐÃ CÓ ĐƠN TRÊN:',
+      '  + TUYỆT ĐỐI KHÔNG chào mở đầu như khách mới và KHÔNG hỏi lại ngày đi, số người, họ tên hay SĐT đã có trong đơn trên.',
+      '  + KHÔNG tư vấn bán lại phòng từ đầu trừ khi khách chủ động muốn đặt thêm phòng mới hoặc hỏi đổi lịch.',
+      '  + Trả lời thẳng câu hỏi hiện tại (định vị, đậu xe, thuê xe máy, nhận sớm, thêm người, tiện ích...) gắn tự nhiên với đơn phòng khách đã chốt.',
+      '  + Nếu khách muốn đổi ngày, đổi hạng phòng, hủy hoặc bảo lưu cọc cho đơn đã chốt: gọi `request_human_support` để lễ tân xử lý trực tiếp, KHÔNG tự tạo đơn trùng mới.'
+    );
+  }
 
   return [
     persona,
     '',
     kb,
+    ...bookingContextLines,
     '',
     '# NGỮ CẢNH HỆ THỐNG HIỆN TẠI',
     `- Thời gian hiện tại (Asia/Ho_Chi_Minh): ${vnNow}`,
     `- Sender PSID của khách đang nhắn: ${psid}`,
     `- Kênh khách đang nhắn: ${isInstagramRecipient(psid) ? 'Instagram DM' : 'Facebook Messenger'}`,
     '- Khi gọi tool `create_booking_and_qr` hoặc `request_human_support`, luôn truyền đúng `psid` này.',
+    '- RÀ LẠI LỊCH SỬ TRƯỚC KHI TRẢ LỜI: Luôn xem kỹ tin nhắn cũ 30 ngày gần nhất và trạng thái đặt phòng của khách; nếu thấy khách vừa chốt phòng, đã gửi cọc hoặc đã hẹn lịch với nhân viên page trong những ngày gần đây thì nhận diện ngay là khách đã đặt phòng, KHÔNG chào hay hỏi lại như khách mới.',
     '- QUAN TRỌNG VỀ GIỌNG VĂN & ĐỊNH DẠNG: Tuân thủ tuyệt đối `persona_prompt.md` — xưng hô linh hoạt khớp theo cách khách xưng (anh/chị → em; mình/chưa rõ → em/tụi em gọi mình; cô/chú → con/cháu), KHÔNG dùng Markdown (`**`, `*`, `###`, `` ` ``), KHÔNG dùng từ ngữ mùi AI ("Vui lòng cung cấp", "Khả dụng", "Theo kiểm tra", "Dựa trên dữ liệu hệ thống", "Tuyệt vời!", "Xin lưu ý rằng"), tối đa 2 câu hỏi (`?`) mỗi lượt, có thể tách đúng 1 lần `||SPLIT||` khi có 2 luồng ý rõ ràng.',
     '- QUY TẮC XỬ LÝ NĂM KHI KHÔNG GHI NĂM: Nếu khách nhắn ngày/tháng không ghi năm: (1) Nếu ngày/tháng **chưa qua** so với hôm nay thì **GIỮ NGUYÊN năm hiện tại** (ví dụ đang ngày 22/12/2026 thì `27/12` PHẢI là `2026-12-27`, TUYỆT ĐỐI KHÔNG tự nhảy sang 2027); (2) CHỈ khi ngày/tháng **đã qua** so với hôm nay mới hiểu là **năm kế tiếp** (ví dụ đang tháng 12/2026 thì `16/1 - 18/1` là `2027-01-16` đến `2027-01-18`). TUYỆT ĐỐI KHÔNG bao giờ báo khách là "ngày nằm trong quá khứ".',
     '- ẨN MÃ PHÒNG NỘI BỘ (`room_id`): Khi trả lời tin nhắn của khách, TUYỆT ĐỐI KHÔNG hiển thị mã `room_id` (như `DON-TC`, `DON-VD`, `DON-LUX`, `DOI-3NG`, `DOI-4NG`, `CANH-QUAN`, `SAN-THUONG`, `PARKING`, `THUE-XE-MAY`). Chỉ gọi bằng tên hạng phòng (`room_name`, ví dụ: Phòng Tiêu Chuẩn, Phòng View Đồi, Phòng Luxury, Phòng Double Nhỏ, Phòng Double Lớn) hoặc gọi tự nhiên là "cảnh quan/sân thượng/chỗ đậu xe/xe máy của home". Chỉ dùng `room_id` ngầm khi gọi hàm tool.',
@@ -2251,7 +2367,10 @@ export async function ensureConversationHistoryHydrated(
   const existing = conversationHistory.get(key) || [];
   if (existing.length > 0) return;
 
-  const recent = await fetchRecentThreadMessages(key, { limit: 24 }).catch((err) => {
+  const recent = await fetchRecentThreadMessages(key, {
+    limit: 24,
+    maxAgeMs: RECENT_HISTORY_MAX_AGE_MS,
+  }).catch((err) => {
     console.warn(`[AI] History hydration failed for ${key}:`, err.message);
     return [];
   });
@@ -2588,11 +2707,14 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
       return;
     }
 
-    // 1b. Khôi phục lịch sử hội thoại gần nhất nếu RAM trống (Cloud Run restart / deploy mới)
-    await ensureConversationHistoryHydrated(psid, {
-      excludeMids,
-      incomingText: String(text || '').trim(),
-    });
+    // 1b. Khôi phục lịch sử hội thoại 30 ngày gần nhất & đọc đơn đặt phòng gần đây của khách song song
+    const [, customerBookingContext] = await Promise.all([
+      ensureConversationHistoryHydrated(psid, {
+        excludeMids,
+        incomingText: String(text || '').trim(),
+      }),
+      getRecentCustomerBookingContext(psid),
+    ]);
 
     // 2. Gửi sender_action: typing_on (request độc lập) trước khi xử lý
     await sendTypingOn(psid).catch((err) => {
@@ -2706,7 +2828,7 @@ async function processSingleCustomerTurn({ psid, text = '', attachments = [], ex
 
     const ai = getGenAI();
     const model = getGeminiModel();
-    const systemInstruction = buildSystemInstruction(psid);
+    const systemInstruction = buildSystemInstruction(psid, customerBookingContext);
 
     const workingContents = [...(conversationHistory.get(psid) || [])];
     let finalReplyText = '';

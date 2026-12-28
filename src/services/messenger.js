@@ -249,11 +249,11 @@ export async function fetchQuotedMessageText(mid, { channel = 'facebook' } = {})
 /**
  * Fetch recent messages from the Meta Conversations API to re-hydrate AI memory
  * after a Cloud Run container restart / cold start.
- * Returns messages sorted oldest -> newest within maxAgeMs (default 24h).
+ * Returns messages sorted oldest -> newest within maxAgeMs (default 30 days).
  */
 export async function fetchRecentThreadMessages(
   psid,
-  { limit = 24, maxAgeMs = 24 * 60 * 60 * 1000 } = {}
+  { limit = 24, maxAgeMs = 30 * 24 * 60 * 60 * 1000 } = {}
 ) {
   const { channel, id } = parseRecipient(psid);
   if (!id) return [];

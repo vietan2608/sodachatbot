@@ -32,6 +32,8 @@ import {
   verifyAndPolishReply,
   isClosingCourtesyMessage,
   markCourtesyAckSent,
+  getRecentCustomerBookingContext,
+  buildSystemInstruction,
 } from '../src/services/ai.js';
 import {
   setMessengerHistoryFetcher,
@@ -2678,5 +2680,195 @@ describe('Group 5: SePay webhook & Telegram callbacks', () => {
     const bikeRes = await toolSendRoomPhotos({ room_id: 'THUE-XE-MAY' }, 'psid_bike_note');
     assert.ok(bikeRes.instruction_note.includes('120.000đ/ngày'));
     assert.ok(bikeRes.instruction_note.includes('150.000đ/ngày'));
+  });
+
+  it('TC48: recognizes returning customers with recent CONFIRMED/HOLD bookings and hydrates 30-day chat history', async () => {
+    useSandbox({
+      rooms: [
+        {
+          room_id: 'DON-VD',
+          room_name: 'Phòng View Đồi',
+          max_guests: '2',
+          total_units: '2',
+          price_weekday: '600.000 ₫',
+          price_weekend: '600.000 ₫',
+          deposit_pct: '50',
+          cleaning_buffer_hrs: '2',
+        },
+      ],
+      bookings: [
+        {
+          booking_id: 'DL261221-OK',
+          created_at: '2026-12-21 15:00:00',
+          psid: 'psid_returning_confirmed',
+          customer_name: 'Xuân Phương',
+          phone: '0922530842',
+          room_id: 'DON-VD',
+          unit_no: '2',
+          check_in: '2027-02-09 14:00:00',
+          check_out: '2027-02-13 12:00:00',
+          guests: '2',
+          total_amount: '3300000',
+          deposit_amount: '1650000',
+          status: 'CONFIRMED',
+          hold_expires_at: '',
+          note: '',
+        },
+        {
+          booking_id: 'DL261222-HD',
+          created_at: '2026-12-22 08:50:00',
+          psid: 'psid_active_hold',
+          customer_name: 'Minh Thư',
+          phone: '0901234567',
+          room_id: 'DON-VD',
+          unit_no: '1',
+          check_in: '2026-12-28 14:00:00',
+          check_out: '2026-12-30 12:00:00',
+          guests: '2',
+          total_amount: '1200000',
+          deposit_amount: '600000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 09:20:00',
+          note: '',
+        },
+        {
+          booking_id: 'DL261222-BR',
+          created_at: '2026-12-22 08:00:00',
+          psid: 'psid_hold_receipt',
+          customer_name: 'Hoàng Nam',
+          phone: '0911223344',
+          room_id: 'DON-VD',
+          unit_no: '1',
+          check_in: '2026-12-28 14:00:00',
+          check_out: '2026-12-29 12:00:00',
+          guests: '2',
+          total_amount: '600000',
+          deposit_amount: '300000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-22 08:30:00', // expired by clock, but has receipt tag
+          note: '[CHO_DUYET_BIEN_LAI]',
+        },
+        {
+          booking_id: 'DL261220-EX',
+          created_at: '2026-12-20 08:00:00',
+          psid: 'psid_expired_or_cancelled',
+          customer_name: 'Khách Hủy',
+          phone: '0988776655',
+          room_id: 'DON-VD',
+          unit_no: '1',
+          check_in: '2026-12-28 14:00:00',
+          check_out: '2026-12-29 12:00:00',
+          guests: '2',
+          total_amount: '600000',
+          deposit_amount: '300000',
+          status: 'HOLD',
+          hold_expires_at: '2026-12-20 08:30:00',
+          note: '',
+        },
+        {
+          booking_id: 'DL261220-CN',
+          created_at: '2026-12-20 09:00:00',
+          psid: 'psid_expired_or_cancelled',
+          customer_name: 'Khách Hủy',
+          phone: '0988776655',
+          room_id: 'DON-VD',
+          unit_no: '1',
+          check_in: '2026-12-28 14:00:00',
+          check_out: '2026-12-29 12:00:00',
+          guests: '2',
+          total_amount: '600000',
+          deposit_amount: '300000',
+          status: 'CANCELLED',
+          hold_expires_at: '',
+          note: '',
+        },
+        {
+          booking_id: 'DL261101-OLD',
+          created_at: '2026-11-01 09:00:00',
+          psid: 'psid_old_past_stay',
+          customer_name: 'Khách Cũ',
+          phone: '0977665544',
+          room_id: 'DON-VD',
+          unit_no: '1',
+          check_in: '2026-11-10 14:00:00',
+          check_out: '2026-11-12 12:00:00',
+          guests: '2',
+          total_amount: '1200000',
+          deposit_amount: '600000',
+          status: 'CONFIRMED',
+          hold_expires_at: '',
+          note: '',
+        },
+      ],
+    });
+
+    // 1. Recent CONFIRMED booking appears in context and system instruction
+    const confirmedCtx = await getRecentCustomerBookingContext('psid_returning_confirmed');
+    assert.equal(confirmedCtx.hasActiveOrRecentBooking, true);
+    assert.equal(confirmedCtx.bookings.length, 1);
+    assert.equal(confirmedCtx.bookings[0].room_name, 'Phòng View Đồi');
+    const sysPrompt = buildSystemInstruction('psid_returning_confirmed', confirmedCtx);
+    assert.ok(sysPrompt.includes('DL261221-OK'));
+    assert.ok(sysPrompt.includes('ĐÃ CHỐT CỌC (CONFIRMED)'));
+    assert.ok(sysPrompt.includes('Phòng View Đồi'));
+    assert.ok(sysPrompt.includes('Xuân Phương'));
+    assert.ok(sysPrompt.includes('TUYỆT ĐỐI KHÔNG chào mở đầu như khách mới'));
+
+    // 2. Active HOLD & HOLD awaiting receipt are recognized; expired HOLD & CANCELLED are ignored
+    const holdCtx = await getRecentCustomerBookingContext('psid_active_hold');
+    assert.equal(holdCtx.hasActiveOrRecentBooking, true);
+    assert.equal(holdCtx.bookings[0].booking_id, 'DL261222-HD');
+
+    const receiptHoldCtx = await getRecentCustomerBookingContext('psid_hold_receipt');
+    assert.equal(receiptHoldCtx.hasActiveOrRecentBooking, true);
+    assert.equal(receiptHoldCtx.bookings[0].awaiting_receipt, true);
+
+    const cancelledCtx = await getRecentCustomerBookingContext('psid_expired_or_cancelled');
+    assert.equal(cancelledCtx.hasActiveOrRecentBooking, false);
+
+    // 3. Old completed CONFIRMED stay (> 14d created & > 2d checked out) is ignored
+    const oldCtx = await getRecentCustomerBookingContext('psid_old_past_stay');
+    assert.equal(oldCtx.hasActiveOrRecentBooking, false);
+
+    // 4. Cold-start hydration keeps messages from 15 days ago (< 30d) and drops messages from 40 days ago (> 30d)
+    clearConversationState();
+    const hydratePsid = 'psid_hydrate_30d';
+    setMessengerHistoryFetcher(async (req) => {
+      if (req.type === 'thread') {
+        return {
+          ownerId: 'page_1',
+          messages: [
+            {
+              mid: 'm_40d_old',
+              role: 'user',
+              text: 'Tin nhắn 40 ngày trước không được nạp',
+              createdTimeMs: Date.parse('2026-11-12T02:00:00Z'),
+            },
+            {
+              mid: 'm_15d_user',
+              role: 'user',
+              text: 'Mình chốt Phòng View Đồi ngày 9-13/2 nha',
+              createdTimeMs: Date.parse('2026-12-07T02:00:00Z'),
+            },
+            {
+              mid: 'm_15d_model',
+              role: 'model',
+              text: 'Dạ em đã giữ Phòng View Đồi cho mình rồi ạ',
+              createdTimeMs: Date.parse('2026-12-07T02:01:00Z'),
+            },
+          ],
+        };
+      }
+      return null;
+    });
+    try {
+      await ensureConversationHistoryHydrated(hydratePsid);
+      const snap = getConversationHistorySnapshot(hydratePsid);
+      assert.equal(snap.length, 2);
+      assert.equal(snap[0].parts[0].text, 'Mình chốt Phòng View Đồi ngày 9-13/2 nha');
+      assert.equal(snap[1].parts[0].text, 'Dạ em đã giữ Phòng View Đồi cho mình rồi ạ');
+    } finally {
+      resetMessengerHistoryFetcher();
+    }
   });
 });
